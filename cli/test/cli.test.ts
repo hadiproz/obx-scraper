@@ -60,6 +60,7 @@ const secret = "private-local-test-value";
 const env = {
   ...Bun.env,
   XDG_STATE_HOME: root,
+  OBX_RUN_DIR: join(root, "obx/runs"),
   XDG_CONFIG_HOME: root,
   XDG_DATA_HOME: root,
   HOME: root,

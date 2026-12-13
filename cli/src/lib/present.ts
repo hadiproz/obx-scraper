@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ScrapeResult } from "@obx/core";
 
@@ -49,11 +50,7 @@ export async function present(text: string, flags: Presentation) {
   const max = Number(flags["max-chars"] ?? 10000);
   if (!max || text.length <= max) return text;
   const dir =
-    flags["out-dir"] ||
-    join(
-      Bun.env.XDG_STATE_HOME || join(Bun.env.HOME!, ".local/state"),
-      "obx/runs",
-    );
+    flags["out-dir"] || Bun.env.OBX_RUN_DIR || join(tmpdir(), "obx/runs");
   const path = resolve(dir, `${Date.now()}-${crypto.randomUUID()}.txt`);
   await Bun.write(path, text, { createPath: true });
   const preview = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
