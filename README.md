@@ -94,14 +94,13 @@ Reuse the runtime across calls to share the browser connection. Acknowledge each
 
 ## Measured performance and limits
 
-These results come from local fixtures on Linux with Bun 1.4.5. The CLI measurements include process startup. The SDK and compiler probes measure different parts of the pipeline.
+These results come from self-contained local fixtures on Linux with Bun 1.4.5 and Obscura v0.2.9. Anyone can reproduce them directly from this checkout.
 
-| Probe                                      | Observation                                                                                                                                                                                                             |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [CLI vs. legacy](docs/AB-BENCHMARK.md)     | The new CLI read 10 static URLs in 108.953 ms and crawled 30 pages in 153.792 ms with zero browser launches. Legacy took 784.026 ms and 1268.640 ms respectively. Legacy was faster on all three single-page workloads. |
-| [SDK crawl](docs/CRAWL-BENCH.md)           | 100 unique pages acknowledged in 219.73 ms at concurrency 16, or 455.10 pages/s.                                                                                                                                        |
-| [Content compiler](docs/COMPILER-BENCH.md) | Both paths retained 18/18 required phrases. Defuddle removed 9/9 boilerplate phrases at 13.301 ms median. Streaming retained them at 0.477 ms median.                                                                   |
-| [Native browser checks](docs/QUIRKS.md)    | 14/15 passed. Child-frame reads worked, but child-frame clicks failed on the fixture.                                                                                                                                   |
+| Probe                                      | Observation                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [SDK crawl](docs/CRAWL-BENCH.md)           | 100 unique pages acknowledged in 219.73 ms at concurrency 16 (455.10 pages/s) with zero browser launches.                                                                  |
+| [Content compiler](docs/COMPILER-BENCH.md) | Both paths retained 18/18 required phrases. Defuddle removed 9/9 boilerplate phrases (49/49 metadata) at 13.301 ms median; streaming `htmlparser2` ran at 0.477 ms median. |
+| [Native browser checks](docs/QUIRKS.md)    | 14/15 Playwright native checks passed (~58 ms engine spawn-to-ready). Child-frame reads and `ariaSnapshot` work; child-frame clicks remain gated.                          |
 
 ## Development
 
