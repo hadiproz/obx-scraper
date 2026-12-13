@@ -6,6 +6,8 @@ import type { ActionReceipt } from "../engine/actions";
 import { Deadline, ObxError, positive } from "./deadline";
 import type { RuntimeConfig, ScrapeRequest } from "./request";
 import { outcome, type ScrapeResult } from "./result";
+import { project } from "./project";
+import { evaluateQuality } from "../content/quality";
 
 export function createRuntime(config: RuntimeConfig = {}) {
   const connection = createConnection(config);
@@ -78,19 +80,43 @@ export function createRuntime(config: RuntimeConfig = {}) {
         config.proxy ||
         config.obeyRobots;
       if (!browserOnly) {
-        const result = await acquireHttp(
-          request.url,
-          {
-            ...request,
-            allowPrivateNetwork: config.allowPrivateNetwork,
-            probeMarkdownSiblings:
-              request.probeMarkdownSiblings ?? config.probeMarkdownSiblings,
-          },
-          deadline,
+        const needsHtml = !!(
+          request.schema ||
+          request.includeTables ||
+          request.includeMicrodata ||
+          request.contentSelector !== undefined
         );
+        const options = {
+          ...request,
+          format: needsHtml ? ("json" as const) : request.format,
+          allowPrivateNetwork: config.allowPrivateNetwork,
+          probeMarkdownSiblings: needsHtml
+            ? false
+            : (request.probeMarkdownSiblings ?? config.probeMarkdownSiblings),
+        };
+        let result = await acquireHttp(request.url, options, deadline);
+        if (
+          !("escalate" in result) &&
+          (result.mode === "md-suffix" || result.mode === "llms-txt") &&
+          evaluateQuality({ ...result, stage: "markdown-probe" }).state !== "ok"
+        ) {
+          result = await acquireHttp(
+            request.url,
+            { ...options, probeMarkdownSiblings: false },
+            deadline,
+          );
+        }
         deadline.assertNotExpired();
-        if (!("escalate" in result))
-          return outcome(request.url, start, actions, warnings, result);
+        if (!("escalate" in result)) {
+          const source = result;
+          return outcome(
+            request.url,
+            start,
+            actions,
+            warnings,
+            await deadline.run(() => project(source, request)),
+          );
+        }
         warnings.push(result.reason);
       }
       const lease = await open(request, deadline, actions);

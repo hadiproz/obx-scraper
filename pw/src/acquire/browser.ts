@@ -1,6 +1,6 @@
 import type { Route } from "playwright-core";
 import { resolveTarget, validateUrl } from "./network-policy";
-import type { AcquiredSource } from "./source";
+import { project, type PageRead } from "../runtime/project";
 import type { Connection } from "../engine/connection";
 import {
   executeAction,
@@ -13,7 +13,7 @@ import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
 
 export interface PageLease {
-  read(): Promise<AcquiredSource>;
+  read(): Promise<PageRead>;
   observe(options?: SemanticOptions): Promise<string>;
   act(action: Action): Promise<ActionReceipt>;
   readonly actions: readonly ActionReceipt[];
@@ -83,15 +83,20 @@ export async function openBrowserPage(
         ...document
       } = await capture(page, request, deadline);
       validateUrl(finalUrl, allowPrivate);
-      return {
-        ...document,
-        mode: "browser",
-        finalUrl,
-        status,
-        contentType: "text/html",
-        transportBytes: null,
-        documentBytes: bytes,
-      };
+      return deadline.run(() =>
+        project(
+          {
+            ...document,
+            mode: "browser",
+            finalUrl,
+            status,
+            contentType: "text/html",
+            transportBytes: null,
+            documentBytes: bytes,
+          },
+          request,
+        ),
+      );
     },
   };
   try {

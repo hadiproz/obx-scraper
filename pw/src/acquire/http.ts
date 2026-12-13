@@ -4,7 +4,8 @@ import {
   validateUrl,
   type HttpOptions,
 } from "./network-policy";
-import { isBotBlock, isCloudflareChallenge, isThinShell } from "./bot-block";
+import { isBotBlock, isCloudflareChallenge } from "./bot-block";
+import { evaluateQuality } from "../content/quality";
 import { isTextual, sniffMedia } from "./media";
 import { inspectHtml } from "./html";
 import type { AcquiredSource, Escalation } from "./source";
@@ -192,7 +193,9 @@ export async function acquireHttp(
   let retried = false,
     refreshed = false;
   const accept =
-    options.format === "html" || options.format === "rawHtml"
+    options.format === "html" ||
+    options.format === "rawHtml" ||
+    options.format === "json"
       ? "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"
       : MARKDOWN_ACCEPT;
   while (true) {
@@ -250,10 +253,22 @@ export async function acquireHttp(
       target = next;
       continue;
     }
+    const quality = evaluateQuality({
+      ...base,
+      stage: "static-html",
+      text,
+      title,
+    });
+    const needsRendering = !text
+      ? /<script\b/i.test(body)
+      : /<script\b(?![^>]*\btype\s*=\s*["']?application\/(?:ld\+)?json)(?:[^>]*\bsrc\s*=|[^>]*>\s*[\w$({])/i.test(
+          body,
+        );
     if (
       response.ok &&
-      (isThinShell(bytes.length, text.length) ||
-        (!text && /<script\b/i.test(body)))
+      !["rawHtml", "html", "json"].includes(options.format ?? "") &&
+      (quality.reason === "THIN_SHELL" ||
+        (quality.state !== "ok" && needsRendering))
     )
       return { escalate: true, reason: "thin-shell" };
     return { ...base, mode: "http-html", title, text, rawHtml: body };

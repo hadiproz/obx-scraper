@@ -69,7 +69,7 @@ export async function resolveTarget(
 export interface HttpOptions {
   allowPrivateNetwork?: boolean;
   headers?: HeadersInit;
-  format?: "markdown" | "text" | "html" | "rawHtml";
+  format?: "markdown" | "text" | "html" | "rawHtml" | "json";
   probeMarkdownSiblings?: boolean;
   maxBytes?: number;
 }

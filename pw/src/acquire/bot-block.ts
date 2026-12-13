@@ -11,9 +11,4 @@ export function isBotBlock(html: string) {
   );
 }
 
-export function isThinShell(htmlBytes: number, textChars: number) {
-  return (
-    (htmlBytes > 50_000 && textChars / htmlBytes < 0.005) ||
-    (htmlBytes >= 3000 && textChars < 200)
-  );
-}
+export { isThinShell } from "../content/quality";

@@ -1,7 +1,7 @@
 import type { AcquiredSource, AcquisitionMode } from "../acquire/source";
 import type { ActionReceipt } from "../engine/actions";
 import { ObxError } from "./deadline";
-import { isBotBlock } from "../acquire/bot-block";
+import type { PageRead, Projection } from "./project";
 
 interface Issue {
   code: string;
@@ -20,11 +20,15 @@ export interface ScrapeResult {
     transportBytes: number | null;
     documentBytes: number | null;
     truncated: boolean;
+    sourceMarkdownChars: number;
+    selectedPayloadChars: number;
   };
   content: Pick<
     AcquiredSource,
     "text" | "title" | "rawHtml" | "markdown" | "media"
-  >;
+  > &
+    Projection;
+  quality?: PageRead["quality"];
   actions: ActionReceipt[];
   errors: Issue[];
   warnings: string[];
@@ -36,7 +40,7 @@ export function outcome(
   start: number,
   actions: ActionReceipt[],
   warnings: string[],
-  source?: AcquiredSource,
+  source?: PageRead,
   error?: unknown,
 ): ScrapeResult {
   const errors: Issue[] = [];
@@ -49,10 +53,7 @@ export function outcome(
     });
   if (source?.status && source.status >= 400)
     errors.push({ code: "HTTP_ERROR", message: `HTTP ${source.status}` });
-  const blocked =
-    source?.mode === "browser" &&
-    !!source.rawHtml &&
-    isBotBlock(source.rawHtml);
+  const blocked = source?.quality.reason === "BOT_BLOCKED";
   if (blocked)
     errors.push({
       code: "BOT_BLOCKED",
@@ -65,10 +66,12 @@ export function outcome(
         message: `${receipt.kind} ${receipt.status}`,
       });
   if (source?.truncated) warnings.push("SOURCE_TRUNCATED");
+  else if (source?.quality.state === "partial" && source.quality.reason)
+    warnings.push(source.quality.reason);
   const state =
-    !source || blocked || (source.status ?? 0) >= 400
+    !source || source.quality.state === "failed"
       ? "failed"
-      : errors.length || source.truncated
+      : errors.length || source.quality.state === "partial"
         ? "partial"
         : "ok";
   return {
@@ -79,11 +82,14 @@ export function outcome(
     finalUrl: source?.finalUrl ?? null,
     status: source?.status ?? null,
     acquisitionMode: source?.mode ?? null,
+    quality: source?.quality,
     source: {
       contentType: source?.contentType ?? "",
       transportBytes: source?.transportBytes ?? null,
       documentBytes: source?.documentBytes ?? null,
       truncated: source?.truncated ?? false,
+      sourceMarkdownChars: source?.quality.sourceMarkdownChars ?? 0,
+      selectedPayloadChars: source?.quality.selectedPayloadChars ?? 0,
     },
     content: {
       title: source?.title ?? "",
@@ -91,6 +97,17 @@ export function outcome(
       rawHtml: source?.rawHtml,
       markdown: source?.markdown,
       media: source?.media,
+      html: source?.html,
+      json: source?.json,
+      metadata: source?.metadata,
+      gear: source?.gear,
+      highlights: source?.highlights,
+      tables: source?.tables,
+      microdata: source?.microdata,
+      snapshot: source?.snapshot,
+      diff: source?.diff,
+      redaction: source?.redaction,
+      payload: source?.payload,
     },
     actions,
     errors,

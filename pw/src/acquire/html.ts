@@ -37,6 +37,15 @@ export function inspectHtml(html: string) {
       },
     })
     .on(
+      "address,article,aside,blockquote,br,div,footer,h1,h2,h3,h4,h5,h6,header,li,main,nav,p,pre,section,td,th,tr",
+      {
+        element(el) {
+          el.before(" ");
+          el.after(" ");
+        },
+      },
+    )
+    .on(
       'head,title,script,style,template,noscript,iframe,object,[hidden],[aria-hidden="true"]',
       {
         element(el) {
@@ -48,7 +57,7 @@ export function inspectHtml(html: string) {
   new HTMLRewriter()
     .onDocument({
       text(chunk) {
-        if (chunk.text) text += chunk.text + " ";
+        text += chunk.text;
       },
     })
     .transform(visible);

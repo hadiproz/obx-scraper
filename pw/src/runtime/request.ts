@@ -3,6 +3,8 @@ import type { HttpOptions } from "../acquire/network-policy";
 import type { Action } from "../engine/actions";
 import type { CaptureOptions } from "../engine/capture";
 import type { ConnectionOptions } from "../engine/connection";
+import type { Schema } from "../content/structured";
+import type { Snapshot } from "../content/diff";
 
 export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
   timeoutMs?: number;
@@ -13,6 +15,14 @@ export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
 export interface ScrapeRequest
   extends Omit<HttpOptions, "allowPrivateNetwork">, CaptureOptions {
   url: string;
+  onlyMainContent?: boolean;
+  contentSelector?: string;
+  query?: string;
+  redactPII?: boolean;
+  schema?: Schema;
+  includeTables?: boolean;
+  includeMicrodata?: boolean;
+  baseline?: Snapshot;
   js?: boolean;
   page?: Page;
   timeoutMs?: number;
