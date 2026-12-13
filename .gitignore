@@ -1,0 +1,35 @@
+# Obscura binaries & release archives (downloaded via `bun run setup` / `obx engine install`)
+.bin/
+obscura
+obscura-worker
+*.tar.gz
+*.zip
+SHA256SUMS
+
+# Dependencies
+node_modules/
+pw/node_modules/
+cli/node_modules/
+
+# Runtime state, caches, and generated artifacts
+out/
+.obx/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+cookies.json
+*.log
+
+# Test / capture outputs
+*.png
+*.pdf
+!docs/**/*.png
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

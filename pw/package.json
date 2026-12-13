@@ -1,0 +1,17 @@
+{
+  "name": "@obx/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright-over-Obscura local scraping, crawling, and semantic automation core",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

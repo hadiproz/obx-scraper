@@ -1,0 +1,24 @@
+{
+  "name": "obx-scraper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-first stealth web scraper, crawler, and multi-engine search CLI/SDK powered by Bun and Obscura",
+  "workspaces": [
+    "pw",
+    "cli"
+  ],
+  "scripts": {
+    "setup": "bun scripts/install-obscura.ts",
+    "check": "bun check",
+    "fmt": "bun fmt",
+    "deps:clean": "bun dedupe && bun prune",
+    "test": "bun --filter '*' test"
+  },
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
+  }
+}

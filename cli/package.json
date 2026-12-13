@@ -1,0 +1,16 @@
+{
+  "name": "@obx/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "obx — Output-oriented CLI for local-first web scraping, crawling, and multi-engine search",
+  "bin": {
+    "obx": "../bin/obx"
+  },
+  "scripts": {
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "@obx/core": "workspace:*"
+  }
+}
