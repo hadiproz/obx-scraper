@@ -8,7 +8,7 @@ Install the workspace dependencies with `bun install` and check `bin/obx doctor`
 
 ```ts
 import { Plugin } from "@opencode/plugin";
-import { createObxCodeModeTools } from "/home/hadiproz/obx-scraper/cli/src/opencode-adapter.ts";
+import { createObxCodeModeTools } from "/path/to/obx-scraper/cli/src/opencode-adapter.ts";
 
 export default Plugin.define({
   id: "obx-get",

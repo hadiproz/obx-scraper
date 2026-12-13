@@ -1,8 +1,10 @@
 # obx-scraper — Architecture & Execution Plan (Greenfield v2 — Revised)
 
 **Status:** REVISED PER OWNER FEEDBACK (2026-12-13)  
-**Repository:** `/home/hadiproz/obx-scraper` (public-ready, zero-binary, pure-Bun GitHub repo)  
-**Legacy Reference (read-only baseline):** `/home/hadiproz/obscura-local` (kept intact for daily use and A/B benchmarking)  
+**Repository:** `~/obx-scraper` (public-ready, zero-binary, pure-Bun GitHub repo)
+
+**Legacy Reference (read-only baseline):** `~/obscura-local` (kept intact for daily use and A/B benchmarking)
+
 **Orchestration Model:** Antigravity (Orchestrator, Architect & Auditor) + OpenCode `xingchi-codex/gpt-6.3-astra#medium` (Implementation Worker)
 
 ---

@@ -20,7 +20,7 @@ function parseArgs(args: string[]) {
   const options = {
     version: DEFAULT_VERSION,
     variant: "stealth" as Variant,
-    dest: Bun.env.OBX_BIN_DIR ?? `${import.meta.dir}/../.bin`,
+    dest: Bun.env.OBX_BIN_DIR || `${import.meta.dir}/../.bin`,
     force: false,
   };
   for (let i = 0; i < args.length; i++) {

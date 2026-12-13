@@ -7,6 +7,8 @@ const calls: {
   method: string;
   name: string;
   args: Record<string, unknown>;
+  protocolVersion?: string;
+  meta?: Record<string, unknown>;
 }[] = [];
 let respond: (call: (typeof calls)[number]) => Response;
 const runtime = createRuntime({
@@ -37,6 +39,8 @@ const server = Bun.serve({
       method: body.method,
       name: body.params?.name,
       args: body.params?.arguments,
+      protocolVersion: body.params?.protocolVersion,
+      meta: body.params?._meta,
     };
     calls.push(call);
     if (body.method === "initialize")
@@ -120,6 +124,19 @@ test("exhausts every free MCP before spending keys, then DDG and SearXNG", async
   expect(calls[3].headers.get("x-api-key")).toBe("test-exa");
   expect(calls[4].headers.get("Authorization")).toBe("Bearer test-fire");
   expect(calls[5].headers.get("x-api-key")).toBe("test-fish");
+  for (const call of calls) {
+    const version = call.headers.get("MCP-Protocol-Version");
+    if (call.level.startsWith("firecrawl-")) {
+      expect(version).toBe("2026-07-28");
+      expect(call.headers.get("Mcp-Method")).toBe("tools/call");
+      expect(call.headers.get("Mcp-Name")).toBe("firecrawl_search");
+      expect(call.meta?.["io.modelcontextprotocol/protocolVersion"]).toBe(
+        "2026-07-28",
+      );
+    } else if (/^(exa|tinyfish)-/.test(call.level)) {
+      expect(version).toBe("2025-11-25");
+    }
+  }
 });
 test("Exa metadata rejects plausible hits before Firecrawl search-only parsing", async () => {
   respond = (c) =>
@@ -187,6 +204,8 @@ test("TinyFish initializes once, paginates in session and caps at 100", async ()
   });
   expect(result.results.length).toBe(100);
   expect(calls[1].method).toBe("initialize");
+  expect(calls[1].level).toBe("tinyfish-keyed");
+  expect(calls[1].protocolVersion).toBe("2025-11-25");
   expect(calls.slice(2).map((c) => c.args.page)).toEqual([
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
   ]);
