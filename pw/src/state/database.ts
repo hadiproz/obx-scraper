@@ -32,6 +32,60 @@ const migrations = [
 `,
 ];
 
+export interface PruneStats {
+  runs: number;
+  cache: number;
+  tickets: number;
+  hints: number;
+}
+
+const DAY_MS = 86_400_000;
+const BATCH_TTL_MS = DAY_MS;
+const RUN_TTL_MS = 7 * DAY_MS;
+const CACHE_TTL_MS = 7 * DAY_MS;
+const TICKET_TTL_MS = 7 * DAY_MS;
+const HINT_TTL_MS = 30 * DAY_MS;
+const MAX_FINISHED_RUNS = 20;
+const MAX_CACHE_ENTRIES = 200;
+
+function pruneDb(db: Database, now = Date.now()): PruneStats {
+  const stats = db
+    .transaction((): PruneStats => {
+      const r1 = db
+        .query(
+          "DELETE FROM runs WHERE kind='batch' AND status!='running' AND updated_at<=?",
+        )
+        .run(now - BATCH_TTL_MS).changes;
+      const r2 = db
+        .query("DELETE FROM runs WHERE status!='running' AND updated_at<=?")
+        .run(now - RUN_TTL_MS).changes;
+      const r3 = db
+        .query(
+          "DELETE FROM runs WHERE run_id IN (SELECT run_id FROM runs WHERE status!='running' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
+        )
+        .run(MAX_FINISHED_RUNS).changes;
+      const c1 = db
+        .query("DELETE FROM cache WHERE saved<=?")
+        .run(now - CACHE_TTL_MS).changes;
+      const c2 = db
+        .query(
+          "DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY saved DESC LIMIT -1 OFFSET ?)",
+        )
+        .run(MAX_CACHE_ENTRIES).changes;
+      const tickets = db
+        .query("DELETE FROM action_tickets WHERE started_at<=?")
+        .run(now - TICKET_TTL_MS).changes;
+      const hints = db
+        .query("DELETE FROM hints WHERE verified<=?")
+        .run(now - HINT_TTL_MS).changes;
+      return { runs: r1 + r2 + r3, cache: c1 + c2, tickets, hints };
+    })
+    .immediate();
+  if (stats.runs + stats.cache + stats.tickets + stats.hints > 0)
+    db.run("PRAGMA incremental_vacuum(64);");
+  return stats;
+}
+
 function open(path: string) {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -49,7 +103,7 @@ function open(path: string) {
   const db = new Database(path, { create: true, strict: true });
   try {
     db.run(
-      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048;",
+      "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048;",
     );
     db.transaction(() => {
       const version = db
@@ -60,6 +114,7 @@ function open(path: string) {
       for (let i = version; i < migrations.length; i++)
         db.run(`${migrations[i]} PRAGMA user_version=${i + 1};`);
     }).immediate();
+    pruneDb(db);
     return db;
   } catch (error) {
     db.close();
@@ -79,6 +134,14 @@ export class StateDatabase {
   get db() {
     if (this.closed) throw new Error("State database is closed");
     return (this.handle ??= open(this.path));
+  }
+  prune(now = Date.now(), compact = false): PruneStats {
+    const stats = pruneDb(this.db, now);
+    if (compact) {
+      this.db.run("PRAGMA wal_checkpoint(TRUNCATE);");
+      this.db.run("VACUUM;");
+    }
+    return stats;
   }
   close() {
     this.closed = true;

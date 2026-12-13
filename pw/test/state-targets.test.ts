@@ -180,3 +180,49 @@ test("freshness cache reuses only complete matching results", async () => {
     site.close();
   }
 });
+
+test("StateDatabase auto-prunes expired runs, cache, and tickets while keeping active runs", () => {
+  const state = new StateDatabase(":memory:");
+  try {
+    const now = Date.now();
+    const oldBatch = now - 2 * 86_400_000;
+    const oldCrawl = now - 10 * 86_400_000;
+    const db = state.db;
+    db.query(
+      "INSERT INTO runs VALUES ('b-old','batch','{}','completed',?,?,'o',1)",
+    ).run(oldBatch, oldBatch);
+    db.query(
+      "INSERT INTO requests(run_id,record_id,dedup,url,depth,anchor,state) VALUES ('b-old','rec-1','d1','https://a.test/',0,'','acknowledged')",
+    ).run();
+    db.query(
+      "INSERT INTO runs VALUES ('c-old','crawl','{}','completed',?,?,'o',1)",
+    ).run(oldCrawl, oldCrawl);
+    db.query(
+      "INSERT INTO runs VALUES ('c-live','crawl','{}','running',?,?,'o',1)",
+    ).run(oldCrawl, oldCrawl);
+    db.query("INSERT INTO cache VALUES ('k-old',?,?)").run(
+      oldCrawl,
+      new Uint8Array([1]),
+    );
+    db.query("INSERT INTO cache VALUES ('k-fresh',?,?)").run(
+      now,
+      new Uint8Array([2]),
+    );
+    db.query(
+      "INSERT INTO action_tickets VALUES ('t-old','click',?,'confirmed')",
+    ).run(oldCrawl);
+    const pruned = state.prune(now);
+    expect(pruned.runs).toBe(2);
+    expect(pruned.cache).toBe(1);
+    expect(pruned.tickets).toBe(1);
+    expect(db.query("SELECT run_id FROM runs").all()).toEqual([
+      { run_id: "c-live" },
+    ]);
+    expect(db.query("SELECT * FROM requests").all()).toEqual([]);
+    expect(db.query("SELECT key FROM cache").all()).toEqual([
+      { key: "k-fresh" },
+    ]);
+  } finally {
+    state.close();
+  }
+});

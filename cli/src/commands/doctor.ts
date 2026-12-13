@@ -3,21 +3,29 @@ import { parse } from "../lib/args";
 import { usage } from "../lib/out";
 import { stringify } from "../lib/present";
 import { status } from "./engine";
-export const help = "obx doctor [--state-path path] [--json]";
+export const help = "obx doctor [--state-path path] [--prune] [--json]";
 export async function run(args: string[]) {
-  const { positionals, values: f } = parse(args, {});
+  const { positionals, values: f } = parse(args, {
+    prune: { type: "boolean" },
+  });
   if (positionals.length) usage(help);
   const state = new StateDatabase(f["state-path"]);
   let healthy = false;
+  let pruned: ReturnType<StateDatabase["prune"]> | undefined;
   try {
     healthy =
       state.db.query<{ quick_check: string }, []>("PRAGMA quick_check").get()
         ?.quick_check === "ok";
+    if (healthy && f.prune) pruned = state.prune(Date.now(), true);
   } catch {
     /* Report unhealthy state alongside other checks. */
   } finally {
     state.close();
   }
+  const sizeBytes =
+    state.path !== ":memory:" && (await Bun.file(state.path).exists())
+      ? Bun.file(state.path).size
+      : 0;
   const engine = await status().catch(() => null);
   let playwright: string | undefined;
   try {
@@ -42,7 +50,12 @@ export async function run(args: string[]) {
     bun,
     engine,
     playwrightCore: playwright ?? null,
-    sqlite: { path: state.path, healthy },
+    sqlite: {
+      path: state.path,
+      healthy,
+      sizeBytes,
+      ...(pruned ? { pruned } : {}),
+    },
     env,
   };
   const ok = bun.supported && engine && playwright && healthy;
