@@ -1,16 +1,17 @@
 import type { Page } from "playwright-core";
 import { Deadline, ObxError } from "../runtime/deadline";
 import { assertMainFrame } from "./semantics";
+import { resolve, type ActionContext, type Target } from "../targets/resolve";
+import { attempted, startAction, finishAction } from "../state/receipts";
 
 export type Action = { frameSelector?: string; timeoutMs?: number } & (
-  | { kind: "click" | "hover"; selector: string }
-  | { kind: "fill"; selector: string; value: string }
-  | {
+  | (Target & { kind: "click" | "hover" })
+  | (Target & { kind: "fill"; value: string })
+  | (Target & {
       kind: "selectOption";
-      selector: string;
       value: string | { label: string };
-    }
-  | { kind: "press"; selector: string; key: string }
+    })
+  | (Target & { kind: "press"; key: string })
   | { kind: "scroll"; deltaY: number; deltaX?: number }
   | { kind: "wait"; ms: number }
   | { kind: "evaluate"; expression: string }
@@ -21,18 +22,34 @@ export interface ActionReceipt {
   status: "confirmed" | "uncertain" | "failed";
   durationMs: number;
   error?: string;
+  ticketId?: string;
 }
 
 export async function executeAction(
   page: Page,
   action: Action,
   budget = new Deadline(),
+  context?: ActionContext,
 ): Promise<ActionReceipt> {
   const start = performance.now();
   const { kind } = action;
   const elapsed = () => Math.round(performance.now() - start);
   let dispatched = false;
+  let ticketId: string | undefined;
+  let confirmed: (() => void) | undefined;
+  function dispatch() {
+    if (context) {
+      ticketId = context.ticketId ?? crypto.randomUUID();
+      startAction(context.state, ticketId, kind);
+    }
+    dispatched = true;
+  }
   try {
+    // A replay must stop before resolving or healing a previously attempted mutation.
+    if (context?.ticketId && attempted(context.state, context.ticketId)) {
+      ticketId = context.ticketId;
+      throw new ObxError("ACTION_UNCERTAIN", "Mutation already attempted");
+    }
     assertMainFrame({
       frameSelector: action.frameSelector,
       scope: "selector" in action ? action.selector : undefined,
@@ -48,6 +65,7 @@ export async function executeAction(
       const opts = { timeout: deadline.timeout() };
       switch (action.kind) {
         case "scroll":
+          dispatch();
           return page.mouse.wheel(action.deltaX ?? 0, action.deltaY);
         case "wait": {
           if (!Number.isSafeInteger(action.ms) || action.ms < 0)
@@ -61,38 +79,56 @@ export async function executeAction(
           return;
         }
         case "evaluate":
+          dispatch();
           await page.evaluate(action.expression);
           return;
-        case "hover":
-          return page.locator(action.selector).hover(opts);
         default: {
-          const target = page.locator(action.selector);
-          // Only poll before dispatch. A rejected mutation may already have taken effect.
-          await target.waitFor({ state: "attached", ...opts });
-          opts.timeout = deadline.timeout();
-          dispatched = true;
-          switch (action.kind) {
-            case "click":
-              return target.click(opts);
-            case "fill":
-              return target.fill(action.value, opts);
-            case "selectOption":
-              await target.selectOption(action.value, opts);
-              return;
-            case "press":
-              return target.press(action.key, opts);
+          const resolved = await resolve(page, action, deadline, context);
+          try {
+            const { target } = resolved;
+            resolved.verify?.();
+            confirmed = resolved.confirmed;
+            opts.timeout = deadline.timeout();
+            if (action.kind === "hover") return await target.hover(opts);
+            dispatch();
+            switch (action.kind) {
+              case "click":
+                return await target.click(opts);
+              case "fill":
+                return await target.fill(action.value, opts);
+              case "selectOption":
+                await target.selectOption(action.value, opts);
+                return;
+              case "press":
+                return await target.press(action.key, opts);
+            }
+          } finally {
+            void resolved.dispose?.();
           }
         }
       }
     });
-    return { kind, status: "confirmed", durationMs: elapsed() };
+    if (ticketId && context) finishAction(context.state, ticketId, true);
+    confirmed?.();
+    return { kind, status: "confirmed", durationMs: elapsed(), ticketId };
   } catch (error) {
+    if (dispatched && context && ticketId) {
+      try {
+        finishAction(context.state, ticketId, false);
+      } catch {
+        /* The durable start still blocks replay. */
+      }
+    }
+    const uncertain =
+      dispatched ||
+      (error instanceof ObxError && error.code === "ACTION_UNCERTAIN");
     // Playwright messages may include selectors, code, keys, or filled values.
     return {
       kind,
-      status: dispatched ? "uncertain" : "failed",
+      status: uncertain ? "uncertain" : "failed",
+      ticketId,
       durationMs: elapsed(),
-      error: dispatched
+      error: uncertain
         ? "ACTION_UNCERTAIN"
         : error instanceof ObxError
           ? error.code

@@ -8,13 +8,17 @@ import {
   type ActionReceipt,
 } from "../engine/actions";
 import { capture } from "../engine/capture";
-import { ariaSnapshot, type SemanticOptions } from "../engine/semantics";
+import type { SemanticOptions } from "../engine/semantics";
+import { observePage, type Observation } from "../targets/observe";
+import type { StateDatabase } from "../state/database";
 import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
 
 export interface PageLease {
   read(): Promise<PageRead>;
-  observe(options?: SemanticOptions): Promise<string>;
+  observe<T extends boolean = false>(
+    options?: SemanticOptions & { recipes?: T },
+  ): Promise<T extends true ? Observation : string>;
   act(action: Action): Promise<ActionReceipt>;
   readonly actions: readonly ActionReceipt[];
   close(): Promise<void>;
@@ -29,6 +33,8 @@ export async function openBrowserPage(
   request: ScrapeRequest,
   deadline: Deadline,
   actions: ActionReceipt[],
+  state: StateDatabase,
+  recordId?: string,
 ): Promise<PageLease> {
   const allowPrivate = config.allowPrivateNetwork ?? false;
   const url = validateUrl(request.url, allowPrivate);
@@ -64,16 +70,25 @@ export async function openBrowserPage(
     close: () => (closed ??= cleanup()),
     async act(action) {
       check();
-      const receipt = await executeAction(page, action, deadline);
+      const receipt = await executeAction(page, action, deadline, {
+        state,
+        identityKey: request.identityKey ?? config.identityKey,
+        ticketId: recordId && `${recordId}/${actions.length}`,
+      });
       actions.push(receipt);
       return receipt;
     },
-    async observe(options = {}) {
+    async observe<T extends boolean = false>(
+      options: SemanticOptions & { recipes?: T } = {},
+    ) {
       check();
-      return ariaSnapshot(page, {
+      const result = await observePage(page, {
         ...options,
         timeout: Math.min(options.timeout ?? Infinity, deadline.timeout()),
       });
+      return (options.recipes ? result : result.snapshot) as T extends true
+        ? Observation
+        : string;
     },
     async read() {
       check();

@@ -8,20 +8,27 @@ import type { RuntimeConfig, ScrapeRequest } from "./request";
 import { outcome, type ScrapeResult } from "./result";
 import { project } from "./project";
 import { evaluateQuality } from "../content/quality";
+import { StateDatabase } from "../state/database";
+import { cached, cacheKey, saveResult } from "../state/cache";
+import { batch } from "../jobs/batch";
+import { crawl, type CrawlRequest } from "../jobs/crawl";
+import type { JobOptions, JobRuntime } from "../jobs/frontier";
+import { mapDomain, sitemapUrls, type MapRequest } from "../discovery/sitemaps";
 
 export function createRuntime(config: RuntimeConfig = {}) {
   const connection = createConnection(config);
   const leases = new Set<PageLease>();
   const shutdown = new AbortController();
+  const state = new StateDatabase(config.statePath);
   let closing: Promise<void> | undefined;
 
-  function prepare(input: ScrapeRequest) {
+  function prepare(input: ScrapeRequest, signal?: AbortSignal) {
     if (shutdown.signal.aborted)
       throw new ObxError("RUNTIME_CLOSED", "Runtime is closed");
     connection.assertOpen();
     const deadline = new Deadline(
       input.timeoutMs ?? config.timeoutMs,
-      shutdown.signal,
+      signal ?? shutdown.signal,
     );
     validateUrl(input.url, config.allowPrivateNetwork);
     const request = {
@@ -31,6 +38,11 @@ export function createRuntime(config: RuntimeConfig = {}) {
     };
     if (request.maxBytes !== undefined) positive(request.maxBytes, "maxBytes");
     if (request.maxNodes !== undefined) positive(request.maxNodes, "maxNodes");
+    if (
+      request.maxAgeMs !== undefined &&
+      (!Number.isSafeInteger(request.maxAgeMs) || request.maxAgeMs < 0)
+    )
+      throw new ObxError("INVALID_OPTION", "Invalid maxAgeMs");
     if (request.maxScrollSteps !== undefined && request.maxScrollSteps !== 0)
       positive(request.maxScrollSteps, "maxScrollSteps");
     return { request, deadline };
@@ -40,6 +52,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
     request: ScrapeRequest,
     deadline: Deadline,
     actions: ActionReceipt[],
+    recordId?: string,
   ) {
     const lease = await openBrowserPage(
       connection,
@@ -47,6 +60,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
       request,
       deadline,
       actions,
+      state,
+      recordId,
     );
     if (closing) {
       await lease.close();
@@ -61,15 +76,28 @@ export function createRuntime(config: RuntimeConfig = {}) {
     return lease;
   }
 
-  async function scrape(input: ScrapeRequest): Promise<ScrapeResult> {
+  async function execute(
+    input: ScrapeRequest,
+    signal?: AbortSignal,
+    recordId?: string,
+  ): Promise<ScrapeResult> {
     const start = performance.now();
     const actions: ActionReceipt[] = [];
     const warnings: string[] = [];
     let deadline: Deadline | undefined;
     try {
-      const operation = prepare(input);
+      const operation = prepare(input, signal);
       deadline = operation.deadline;
       const { request } = operation;
+      const key = cacheKey(request, config);
+      if (key) {
+        const hit = cached(state, key, request.maxAgeMs!);
+        if (hit) return { ...hit, requestedUrl: input.url };
+      }
+      function finish(result: ScrapeResult) {
+        if (key && !shutdown.signal.aborted) saveResult(state, key, result);
+        return result;
+      }
       const browserOnly =
         request.js ||
         request.actions?.length ||
@@ -109,24 +137,22 @@ export function createRuntime(config: RuntimeConfig = {}) {
         deadline.assertNotExpired();
         if (!("escalate" in result)) {
           const source = result;
-          return outcome(
-            request.url,
-            start,
-            actions,
-            warnings,
-            await deadline.run(() => project(source, request)),
+          return finish(
+            outcome(
+              request.url,
+              start,
+              actions,
+              warnings,
+              await deadline.run(() => project(source, request)),
+            ),
           );
         }
         warnings.push(result.reason);
       }
-      const lease = await open(request, deadline, actions);
+      const lease = await open(request, deadline, actions, recordId);
       try {
-        return outcome(
-          request.url,
-          start,
-          actions,
-          warnings,
-          await lease.read(),
+        return finish(
+          outcome(request.url, start, actions, warnings, await lease.read()),
         );
       } finally {
         await lease.close();
@@ -158,9 +184,29 @@ export function createRuntime(config: RuntimeConfig = {}) {
     shutdown.abort();
     await Promise.all([...leases].map((lease) => lease.close()));
     await connection.close();
+    state.close();
   }
+  const runtime: JobRuntime = {
+    state,
+    signal: shutdown.signal,
+    execute,
+    scrape: (input) => execute(input),
+    sitemapUrls: (request, signal) =>
+      sitemapUrls(
+        { ...request, timeoutMs: request.timeoutMs ?? config.timeoutMs },
+        config.allowPrivateNetwork,
+        signal ?? shutdown.signal,
+      ),
+  };
   return {
-    scrape,
+    scrape: runtime.scrape,
+    sitemapUrls: runtime.sitemapUrls,
+    map: (request: MapRequest) => mapDomain(runtime, request),
+    batch: (
+      requests: readonly (ScrapeRequest | string)[],
+      options?: JobOptions,
+    ) => batch(runtime, requests, options),
+    crawl: (request: CrawlRequest) => crawl(runtime, request),
     openPage,
     stats: connection.stats,
     close: () => (closing ??= close()),

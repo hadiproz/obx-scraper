@@ -1,0 +1,182 @@
+import { test, expect } from "bun:test";
+import { existsSync, statSync, rmSync } from "node:fs";
+import type { Page } from "playwright-core";
+import { createRuntime, StateDatabase } from "../src";
+import { fixtureServer } from "./fixture-server";
+import { lookupHint, saveHint } from "../src/state/hints";
+import { fingerprint } from "../src/targets/fingerprint";
+import { executeAction } from "../src/engine/actions";
+import { startAction } from "../src/state/receipts";
+
+test("lazy private WAL database, durable uncertain and interrupted tickets", async () => {
+  const dir = `${Bun.env.TMPDIR || "/tmp"}/obx-${crypto.randomUUID()}`;
+  const path = dir + "/state.sqlite";
+  let state = new StateDatabase(path);
+  let calls = 0;
+  const page = {
+    locator: () => ({
+      waitFor: async () => {},
+      click: async () => {
+        calls++;
+        throw Error("lost response");
+      },
+    }),
+  } as unknown as Page;
+  const click = () =>
+    executeAction(page, { kind: "click", selector: "#buy" }, undefined, {
+      state,
+      ticketId: "once",
+    });
+  try {
+    expect(existsSync(path)).toBe(false);
+    for (const [key, value] of Object.entries({
+      journal_mode: "wal",
+      synchronous: 2,
+      foreign_keys: 1,
+      busy_timeout: 5000,
+      cache_size: -2048,
+      user_version: 1,
+    })) {
+      expect(Object.values(state.db.query(`PRAGMA ${key}`).get()!)[0]).toBe(
+        value,
+      );
+    }
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect((await click()).error).toBe("ACTION_UNCERTAIN");
+    startAction(state, "interrupted", "click");
+    state.close();
+    state = new StateDatabase(path);
+    expect(
+      state.db
+        .query("SELECT state FROM action_tickets WHERE ticket_id='once'")
+        .get(),
+    ).toEqual({ state: "ACTION_UNCERTAIN" });
+    expect(() => startAction(state, "interrupted", "click")).toThrow();
+    expect((await click()).error).toBe("ACTION_UNCERTAIN");
+    expect(calls).toBe(1);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verified hints expire, partition identities, evict oldest and discard sensitive fields", () => {
+  const state = new StateDatabase(":memory:");
+  const key = {
+    origin: "https://example.org",
+    routeKey: "/form",
+    identityKey: "private-owner",
+    actionKind: "fill",
+  };
+  const fp = {
+    ...fingerprint({
+      tag: "input",
+      id: "sensitive",
+      role: "",
+      testId: "",
+      name: "",
+      ariaLabel: "private label",
+      label: "",
+      text: "",
+      context: "",
+    }),
+    value: "secret-password",
+    cookie: "secret-cookie",
+  };
+  try {
+    saveHint(state, key, fp, 0);
+    expect(
+      lookupHint(state, { ...key, identityKey: "other" }, 1),
+    ).toBeUndefined();
+    expect(lookupHint(state, key, 1)?.tag).toBe("input");
+    expect(lookupHint(state, key, 30 * 86400000)).toBeUndefined();
+    expect(
+      JSON.stringify(state.db.query("SELECT * FROM hints").get()),
+    ).not.toMatch(/private|secret|sensitive/);
+    for (let i = 1; i <= 1000; i++)
+      saveHint(state, { ...key, routeKey: String(i) }, fp, i + 1);
+    expect(lookupHint(state, key, 2000)).toBeUndefined();
+    expect(state.db.query("SELECT count(*) n FROM hints").get()).toEqual({
+      n: 1000,
+    });
+  } finally {
+    state.close();
+  }
+});
+
+test("strict healing, child gating and invalidation of observed recipes", async () => {
+  const site = fixtureServer();
+  const runtime = createRuntime({
+    allowPrivateNetwork: true,
+    identityKey: "owner",
+    statePath: ":memory:",
+  });
+  try {
+    const page = await runtime.openPage({ url: site.origin + "/form" });
+    const child = await page.observe({
+      frameSelector: "#frame",
+      recipes: true,
+    });
+    expect(
+      (await page.act({ kind: "click", recipe: child.recipes[0] })).error,
+    ).toBe("CHILD_FRAME_ACTION_UNSUPPORTED");
+    const observed = await page.observe({ recipes: true });
+    const recipe = observed.recipes.find((r) => r.name === "Submit form")!;
+    expect(recipe.role).toBe("button");
+    expect(
+      (await page.act({ kind: "fill", label: "Search query", value: "secret" }))
+        .status,
+    ).toBe("confirmed");
+    const click = () =>
+      page.act({ kind: "click", selector: "#go", timeoutMs: 1000 });
+    expect((await click()).status).toBe("confirmed");
+    const evaluate = (expression: string) =>
+      page.act({ kind: "evaluate", expression });
+    await evaluate(
+      `document.querySelector('#go').id='redesigned';document.querySelector('output').textContent='Reset'`,
+    );
+    expect((await click()).status).toBe("confirmed");
+    expect((await page.read()).text).toContain("Submitted");
+    await evaluate(
+      `document.body.appendChild(document.querySelector('button').cloneNode(true))`,
+    );
+    expect((await click()).error).toBe("TARGET_MISS");
+    await evaluate(`history.pushState({},'', '/changed')`);
+    expect((await page.observe({ recipes: true })).epoch).not.toBe(
+      observed.epoch,
+    );
+    expect((await page.act({ kind: "click", recipe })).error).toBe(
+      "STALE_TARGET",
+    );
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});
+
+test("freshness cache reuses only complete matching results", async () => {
+  const site = fixtureServer();
+  const runtime = createRuntime({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    const get = (path: string, onlyMainContent = false) =>
+      runtime.scrape({
+        url: site.origin + path,
+        maxAgeMs: 10000,
+        onlyMainContent,
+      });
+    expect((await get("/static")).state).toBe("ok");
+    await get("/static#fragment");
+    expect(site.hits).toHaveLength(1);
+    await get("/static", true);
+    await get("/missing");
+    await get("/missing");
+    expect(site.hits).toHaveLength(4);
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});

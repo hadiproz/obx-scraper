@@ -7,6 +7,8 @@ import type { Schema } from "../content/structured";
 import type { Snapshot } from "../content/diff";
 
 export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
+  statePath?: string;
+  identityKey?: string;
   timeoutMs?: number;
   probeMarkdownSiblings?: boolean;
   blockTrackers?: boolean;
@@ -15,6 +17,8 @@ export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
 export interface ScrapeRequest
   extends Omit<HttpOptions, "allowPrivateNetwork">, CaptureOptions {
   url: string;
+  identityKey?: string;
+  maxAgeMs?: number;
   onlyMainContent?: boolean;
   contentSelector?: string;
   query?: string;

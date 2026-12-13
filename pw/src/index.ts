@@ -1,4 +1,22 @@
 export { createRuntime, type Runtime } from "./runtime/runtime";
+export { StateDatabase } from "./state/database";
+export type { JobStatus } from "./state/receipts";
+export type { JobOptions, JobHandle } from "./jobs/frontier";
+export type { BatchItemResult } from "./jobs/batch";
+export type { CrawlRequest, CrawlItemResult } from "./jobs/crawl";
+export {
+  extractLinks,
+  normalizeUrl,
+  type LinkOptions,
+  type Link,
+} from "./discovery/links";
+export { mapDomain, parseSitemap, type MapRequest } from "./discovery/sitemaps";
+export {
+  observePage,
+  type Observation,
+  type TargetRecipe,
+} from "./targets/observe";
+export type { Target } from "./targets/resolve";
 export {
   compileHtml,
   type Block,
