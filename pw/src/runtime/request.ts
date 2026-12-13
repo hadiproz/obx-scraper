@@ -28,6 +28,7 @@ export interface ScrapeRequest
   includeMicrodata?: boolean;
   baseline?: Snapshot;
   js?: boolean;
+  viewport?: { width: number; height: number };
   page?: Page;
   timeoutMs?: number;
   actions?: readonly Action[];

@@ -4,7 +4,7 @@ import {
   normalizeUrl,
   type LinkOptions,
 } from "../discovery/links";
-import { positive } from "../runtime/deadline";
+import { ObxError, positive } from "../runtime/deadline";
 import type { ScrapeRequest } from "../runtime/request";
 import type { ScrapeResult } from "../runtime/result";
 import { Receipts } from "../state/receipts";
@@ -34,6 +34,41 @@ export interface CrawlItemResult {
   url: string;
   depth: number;
   result: ScrapeResult;
+}
+
+export function resumeCrawl(
+  runtime: JobRuntime,
+  runId: string,
+  overrides: Omit<JobOptions, "runId"> = {},
+) {
+  const row = runtime.state.db
+    .query<{ config_json: string }, [string]>(
+      "SELECT config_json FROM runs WHERE run_id=? AND kind='crawl'",
+    )
+    .get(runId);
+  if (!row) throw new ObxError("INVALID_RUN", "Unknown crawl run ID");
+  const { start, options, include, exclude, ...saved } = JSON.parse(
+    row.config_json,
+  );
+  function pattern(value: string) {
+    const end = value.lastIndexOf("/");
+    return new RegExp(value.slice(1, end), value.slice(end + 1));
+  }
+  const restore = (value?: string | string[]) =>
+    Array.isArray(value)
+      ? value.map(pattern)
+      : value
+        ? pattern(value)
+        : undefined;
+  return crawl(runtime, {
+    ...options,
+    ...saved,
+    url: start,
+    include: restore(include),
+    exclude: restore(exclude),
+    ...overrides,
+    runId,
+  });
 }
 
 export function crawl(runtime: JobRuntime, request: CrawlRequest) {

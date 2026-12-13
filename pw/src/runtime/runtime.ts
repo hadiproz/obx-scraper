@@ -11,7 +11,8 @@ import { evaluateQuality } from "../content/quality";
 import { StateDatabase } from "../state/database";
 import { cached, cacheKey, saveResult } from "../state/cache";
 import { batch } from "../jobs/batch";
-import { crawl, type CrawlRequest } from "../jobs/crawl";
+import { searchWeb, type SearchRequest } from "../discovery/search";
+import { crawl, resumeCrawl, type CrawlRequest } from "../jobs/crawl";
 import type { JobOptions, JobRuntime } from "../jobs/frontier";
 import { mapDomain, sitemapUrls, type MapRequest } from "../discovery/sitemaps";
 
@@ -198,8 +199,10 @@ export function createRuntime(config: RuntimeConfig = {}) {
         signal ?? shutdown.signal,
       ),
   };
-  return {
+  const api = {
     scrape: runtime.scrape,
+    search: (request: SearchRequest) =>
+      searchWeb(api, request, shutdown.signal),
     sitemapUrls: runtime.sitemapUrls,
     map: (request: MapRequest) => mapDomain(runtime, request),
     batch: (
@@ -207,10 +210,13 @@ export function createRuntime(config: RuntimeConfig = {}) {
       options?: JobOptions,
     ) => batch(runtime, requests, options),
     crawl: (request: CrawlRequest) => crawl(runtime, request),
+    resumeCrawl: (runId: string, options?: Omit<JobOptions, "runId">) =>
+      resumeCrawl(runtime, runId, options),
     openPage,
     stats: connection.stats,
     close: () => (closing ??= close()),
   };
+  return api;
 }
 
 export type Runtime = ReturnType<typeof createRuntime>;

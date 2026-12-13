@@ -1,6 +1,6 @@
 import { Parser } from "htmlparser2";
 import { rankByBM25 } from "../content/bm25";
-import { Deadline, positive } from "../runtime/deadline";
+import { Deadline, ObxError, positive } from "../runtime/deadline";
 import { validateUrl, followRedirects } from "../acquire/network-policy";
 import { collectBody } from "../acquire/http";
 import type { ScrapeRequest } from "../runtime/request";
@@ -138,6 +138,13 @@ export async function mapDomain(runtime: MapRuntime, request: MapRequest) {
     }),
     runtime.sitemapUrls(request),
   ]);
+  if (page.state === "failed" && !urls.length) {
+    const issue = page.errors[0];
+    throw new ObxError(
+      issue?.code ?? "MAP_FAILED",
+      issue?.message ?? "No reachable discovery source",
+    );
+  }
   const links = new Map<string, string>();
   const start = normalizeUrl(request.url)!;
   if (linkFilter(start, request)(start)) links.set(start, "");

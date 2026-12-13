@@ -1,5 +1,15 @@
 export { createRuntime, type Runtime } from "./runtime/runtime";
+export {
+  searchWeb,
+  parseMcpResponse,
+  type SearchRequest,
+  type SearchResult,
+  type SearchHit,
+  type SearchEngine,
+  type SearchLevel,
+} from "./discovery/search";
 export { StateDatabase } from "./state/database";
+export { resolveBinary } from "./engine/binary";
 export type { JobStatus } from "./state/receipts";
 export type { JobOptions, JobHandle } from "./jobs/frontier";
 export type { BatchItemResult } from "./jobs/batch";

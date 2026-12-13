@@ -15,6 +15,11 @@ import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
 
 export interface PageLease {
+  shot(options: {
+    pdf?: boolean;
+    fullPage?: boolean;
+    waitMs?: number;
+  }): Promise<Uint8Array>;
   read(): Promise<PageRead>;
   observe<T extends boolean = false>(
     options?: SemanticOptions & { recipes?: T },
@@ -66,6 +71,22 @@ export async function openBrowserPage(
     await release();
   }
   const lease: PageLease = {
+    async shot({ pdf, fullPage, waitMs }) {
+      check();
+      if (waitMs)
+        await deadline.run(() =>
+          Bun.sleep(Math.min(waitMs, deadline.timeout())),
+        );
+      return deadline.run(() =>
+        pdf
+          ? page.pdf({ printBackground: true })
+          : page.screenshot({
+              type: "png",
+              fullPage,
+              timeout: deadline.timeout(),
+            }),
+      );
+    },
     actions,
     close: () => (closed ??= cleanup()),
     async act(action) {
@@ -116,6 +137,8 @@ export async function openBrowserPage(
   };
   try {
     await deadline.run(() => page.route("**/*", guard));
+    if (request.viewport)
+      await deadline.run(() => page.setViewportSize(request.viewport!));
     const response = await page.goto(url.href, {
       timeout: deadline.timeout(),
       waitUntil: request.waitUntil ?? "load",
