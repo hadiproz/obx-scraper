@@ -8,10 +8,10 @@ The TypeScript workspaces run on the Rust-based Bun 1.4.5+ runtime. `playwright-
 
 ## Quick start
 
-Install [Bun](https://bun.sh/) 1.4.5 or newer. Replace `<repository-url>` with the clone URL from GitHub. The commands below use a POSIX shell.
+Install [Bun](https://bun.sh/) 1.4.5 or newer. The commands below use a POSIX shell.
 
 ```sh
-git clone <repository-url> obx-scraper
+git clone https://github.com/hadiproz/obx-scraper.git
 cd obx-scraper
 bun install
 bun run setup
