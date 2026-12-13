@@ -4,14 +4,14 @@ Tested on 2026-12-13 in the `obx-scraper` checkout.
 
 ## Runtime and engine
 
-| Component | Verified value |
-|---|---|
-| Bun | `1.4.5` |
-| Obscura | `0.2.9` |
-| Release asset | `obscura-x86_64-linux-stealth.tar.gz` |
-| Archive SHA-256 | `4404ed0ca6f96152a1f57aae2dc3dd41e138da16ac5182d03cdec97a2de28d2f` |
-| Playwright driver | `playwright-core@1.66.0` |
-| OS / architecture | Linux x86_64 (WSL2; kernel `6.18.58.1-microsoft-standard-WSL2`) |
+| Component         | Verified value                                                     |
+| ----------------- | ------------------------------------------------------------------ |
+| Bun               | `1.4.5`                                                            |
+| Obscura           | `0.2.9`                                                            |
+| Release asset     | `obscura-x86_64-linux-stealth.tar.gz`                              |
+| Archive SHA-256   | `4404ed0ca6f96152a1f57aae2dc3dd41e138da16ac5182d03cdec97a2de28d2f` |
+| Playwright driver | `playwright-core@1.66.0`                                           |
+| OS / architecture | Linux x86_64 (WSL2; kernel `6.18.58.1-microsoft-standard-WSL2`)    |
 
 Installer metadata is written to `.bin/.installed.json`. The installed binary reports `obscura 0.2.9`.
 
@@ -19,23 +19,23 @@ Installer metadata is written to `.bin/.installed.json`. The installed binary re
 
 The probe ran against a local Bun HTTP fixture. **14/15 checks passed.** All 11 original checks passed, compared with the 9/11 v0.2.6 baseline: child-frame locator reads and `frameLocator` reads now pass. The remaining new failure is child-frame mouse dispatch: the child button locator reports a zero-sized, origin-position bounding box (`0,0 0x0`), and neither locator click nor clicking that reported box changed the frame's state.
 
-| # | Check | Result | Observation |
-|---:|---|---|---|
-| 1 | `locator.fill` with newline and quote | PASS | Value round-tripped as `quo"te\nline2`. |
-| 2 | `locator.fill` on textarea | PASS | `area text` round-tripped. |
-| 3 | `page.selectOption` by value and label | PASS | `b`, then `a`. |
-| 4 | `page.on("console")` | PASS | Received `log:eval-log`. |
-| 5 | `page.waitForResponse` for fetch | PASS | Response status 200. |
-| 6 | `page.on("request")` | PASS | Saw `/api/ping?evt=1`. |
-| 7 | `page.route` + `fulfill` | PASS | Fetch returned `MOCKED-NATIVE`. |
-| 8 | `page.frames()` exposes child | PASS | Two frames. |
-| 9 | Child-frame locator read | PASS | Read `frame-h1`. |
-| 10 | `frameLocator` read | PASS | Read `frame-h1`. |
-| 11 | `waitForURL` on `pushState` | PASS | Reached `/spa-route`. |
-| 12 | Main-frame `ariaSnapshot`, `getByRole`, `getByLabel` | PASS | Snapshot 124 chars; found `Main action` and label target `q`. |
-| 13 | Child-frame click | FAIL | Locator click timed out; bounding box was `0,0 0x0`; raw `page.mouse.click` did not update frame state. |
-| 14 | Child-frame `ariaSnapshot()` | PASS | Snapshot contained heading `frame-h1` and button `Child action`. |
-| 15 | v0.2.9 flags and storage persistence | PASS with flag caveat | `--stealth --platform linux --storage-dir` started CDP; cookie and localStorage survived restart. The binary rejected `--fingerprint-seed 42`; retry with `OBSCURA_FINGERPRINT_SEED=42` succeeded. |
+|   # | Check                                                | Result                | Observation                                                                                                                                                                                        |
+| --: | ---------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `locator.fill` with newline and quote                | PASS                  | Value round-tripped as `quo"te\nline2`.                                                                                                                                                            |
+|   2 | `locator.fill` on textarea                           | PASS                  | `area text` round-tripped.                                                                                                                                                                         |
+|   3 | `page.selectOption` by value and label               | PASS                  | `b`, then `a`.                                                                                                                                                                                     |
+|   4 | `page.on("console")`                                 | PASS                  | Received `log:eval-log`.                                                                                                                                                                           |
+|   5 | `page.waitForResponse` for fetch                     | PASS                  | Response status 200.                                                                                                                                                                               |
+|   6 | `page.on("request")`                                 | PASS                  | Saw `/api/ping?evt=1`.                                                                                                                                                                             |
+|   7 | `page.route` + `fulfill`                             | PASS                  | Fetch returned `MOCKED-NATIVE`.                                                                                                                                                                    |
+|   8 | `page.frames()` exposes child                        | PASS                  | Two frames.                                                                                                                                                                                        |
+|   9 | Child-frame locator read                             | PASS                  | Read `frame-h1`.                                                                                                                                                                                   |
+|  10 | `frameLocator` read                                  | PASS                  | Read `frame-h1`.                                                                                                                                                                                   |
+|  11 | `waitForURL` on `pushState`                          | PASS                  | Reached `/spa-route`.                                                                                                                                                                              |
+|  12 | Main-frame `ariaSnapshot`, `getByRole`, `getByLabel` | PASS                  | Snapshot 124 chars; found `Main action` and label target `q`.                                                                                                                                      |
+|  13 | Child-frame click                                    | FAIL                  | Locator click timed out; bounding box was `0,0 0x0`; raw `page.mouse.click` did not update frame state.                                                                                            |
+|  14 | Child-frame `ariaSnapshot()`                         | PASS                  | Snapshot contained heading `frame-h1` and button `Child action`.                                                                                                                                   |
+|  15 | v0.2.9 flags and storage persistence                 | PASS with flag caveat | `--stealth --platform linux --storage-dir` started CDP; cookie and localStorage survived restart. The binary rejected `--fingerprint-seed 42`; retry with `OBSCURA_FINGERPRINT_SEED=42` succeeded. |
 
 ### Phase 1 implications
 
@@ -50,19 +50,19 @@ Measurements are milliseconds on this host, using local HTTP fixtures and a 15,0
 ### Cold start
 
 | Trial | Spawn → CDP ready | `connectOverCDP` | First local `goto` |
-|---:|---:|---:|---:|
-| 1 | 61.976 | 30.005 | 49.895 |
-| 2 | 56.910 | 9.410 | 26.781 |
-| 3 | 54.872 | 9.019 | 26.130 |
+| ----: | ----------------: | ---------------: | -----------------: |
+|     1 |            61.976 |           30.005 |             49.895 |
+|     2 |            56.910 |            9.410 |             26.781 |
+|     3 |            54.872 |            9.019 |             26.130 |
 
 ### Dense pages
 
 | Interactive elements | `innerText` | `textContent` | `getBoundingClientRect` loop | `getComputedStyle` loop | `ariaSnapshot` |
-|---:|---:|---:|---:|---:|---:|
-| 200 | 13.182 | 2.459 | 9.991 | 39.576 | 68.342 |
-| 400 | 11.845 | 1.476 | 21.751 | 53.171 | 101.036 |
-| 800 | 9.958 | 1.503 | 48.449 | 101.323 | 137.656 |
-| 1000 | 24.980 | 1.997 | 53.862 | 119.999 | 151.606 |
+| -------------------: | ----------: | ------------: | ---------------------------: | ----------------------: | -------------: |
+|                  200 |      13.182 |         2.459 |                        9.991 |                  39.576 |         68.342 |
+|                  400 |      11.845 |         1.476 |                       21.751 |                  53.171 |        101.036 |
+|                  800 |       9.958 |         1.503 |                       48.449 |                 101.323 |        137.656 |
+|                 1000 |      24.980 |         1.997 |                       53.862 |                 119.999 |        151.606 |
 
 ### Phase 1 implications
 

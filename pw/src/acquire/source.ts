@@ -1,0 +1,27 @@
+export type AcquisitionMode =
+  | "md-suffix"
+  | "llms-txt"
+  | "http-markdown"
+  | "http-html"
+  | "http-media"
+  | "browser";
+
+export interface AcquiredSource {
+  mode: AcquisitionMode;
+  finalUrl: string;
+  status: number | null;
+  contentType: string;
+  title: string;
+  transportBytes: number | null;
+  documentBytes: number | null;
+  truncated: boolean;
+  text: string;
+  rawHtml?: string;
+  markdown?: string;
+  media?: Uint8Array;
+}
+
+export interface Escalation {
+  escalate: true;
+  reason: "cf-challenge" | "bot-block" | "thin-shell";
+}

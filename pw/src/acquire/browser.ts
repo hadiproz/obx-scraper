@@ -1,0 +1,121 @@
+import type { Route } from "playwright-core";
+import { resolveTarget, validateUrl } from "./network-policy";
+import type { AcquiredSource } from "./source";
+import type { Connection } from "../engine/connection";
+import {
+  executeAction,
+  type Action,
+  type ActionReceipt,
+} from "../engine/actions";
+import { capture } from "../engine/capture";
+import { ariaSnapshot, type SemanticOptions } from "../engine/semantics";
+import { Deadline, ObxError } from "../runtime/deadline";
+import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
+
+export interface PageLease {
+  read(): Promise<AcquiredSource>;
+  observe(options?: SemanticOptions): Promise<string>;
+  act(action: Action): Promise<ActionReceipt>;
+  readonly actions: readonly ActionReceipt[];
+  close(): Promise<void>;
+}
+
+const tracker =
+  /(^|\.)(?:doubleclick\.net|google-analytics\.com|googletagmanager\.com|connect\.facebook\.net|hotjar\.com|segment\.io)$/i;
+
+export async function openBrowserPage(
+  connection: Connection,
+  config: RuntimeConfig,
+  request: ScrapeRequest,
+  deadline: Deadline,
+  actions: ActionReceipt[],
+): Promise<PageLease> {
+  const allowPrivate = config.allowPrivateNetwork ?? false;
+  const url = validateUrl(request.url, allowPrivate);
+  await resolveTarget(url, allowPrivate, deadline);
+  const { page, release } = await connection.acquire(deadline, request.page);
+  let closed: Promise<void> | undefined;
+  let status: number | null = null;
+  function check() {
+    connection.assertOpen();
+    if (closed) throw new ObxError("LEASE_CLOSED", "Page lease is closed");
+    deadline.assertNotExpired();
+  }
+  async function guard(route: Route) {
+    try {
+      const target = validateUrl(route.request().url(), allowPrivate);
+      if (
+        (request.blockTrackers ?? config.blockTrackers) &&
+        tracker.test(target.hostname)
+      )
+        return await route.abort();
+      await resolveTarget(target, allowPrivate, deadline);
+      await route.fallback();
+    } catch {
+      await route.abort().catch(() => {});
+    }
+  }
+  async function cleanup() {
+    await page.unroute("**/*", guard).catch(() => {});
+    await release();
+  }
+  const lease: PageLease = {
+    actions,
+    close: () => (closed ??= cleanup()),
+    async act(action) {
+      check();
+      const receipt = await executeAction(page, action, deadline);
+      actions.push(receipt);
+      return receipt;
+    },
+    async observe(options = {}) {
+      check();
+      return ariaSnapshot(page, {
+        ...options,
+        timeout: Math.min(options.timeout ?? Infinity, deadline.timeout()),
+      });
+    },
+    async read() {
+      check();
+      const {
+        url: finalUrl,
+        bytes,
+        ...document
+      } = await capture(page, request, deadline);
+      validateUrl(finalUrl, allowPrivate);
+      return {
+        ...document,
+        mode: "browser",
+        finalUrl,
+        status,
+        contentType: "text/html",
+        transportBytes: null,
+        documentBytes: bytes,
+      };
+    },
+  };
+  try {
+    await deadline.run(() => page.route("**/*", guard));
+    const response = await page.goto(url.href, {
+      timeout: deadline.timeout(),
+      waitUntil: request.waitUntil ?? "load",
+    });
+    status = response?.status() ?? null;
+    validateUrl(page.url(), allowPrivate);
+    for (const action of request.actions ?? []) {
+      if ((await lease.act(action)).status !== "confirmed") return lease;
+    }
+    for (let i = 0; i < (request.maxScrollSteps ?? 0); i++) {
+      if (
+        (await lease.act({ kind: "scroll", deltaY: 800 })).status !==
+        "confirmed"
+      )
+        break;
+      await deadline.run(() => Bun.sleep(100));
+    }
+    return lease;
+  } catch (error) {
+    await lease.close();
+    throw error;
+  }
+}

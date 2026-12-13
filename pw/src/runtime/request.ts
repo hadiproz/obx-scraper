@@ -1,0 +1,23 @@
+import type { Page } from "playwright-core";
+import type { HttpOptions } from "../acquire/network-policy";
+import type { Action } from "../engine/actions";
+import type { CaptureOptions } from "../engine/capture";
+import type { ConnectionOptions } from "../engine/connection";
+
+export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
+  timeoutMs?: number;
+  probeMarkdownSiblings?: boolean;
+  blockTrackers?: boolean;
+}
+
+export interface ScrapeRequest
+  extends Omit<HttpOptions, "allowPrivateNetwork">, CaptureOptions {
+  url: string;
+  js?: boolean;
+  page?: Page;
+  timeoutMs?: number;
+  actions?: readonly Action[];
+  maxScrollSteps?: number;
+  blockTrackers?: boolean;
+  waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
+}

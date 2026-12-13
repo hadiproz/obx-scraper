@@ -12,6 +12,7 @@
 Build **`obx-scraper`** (CLI command: `obx`, core SDK: `@obx/core` in `pw/`, optional OpenCode Code Mode plugin adapter): **the strongest 100% local-first, anti-detect web scraper, bulk crawler, and multi-engine search toolkit** for local users and AI coding agents.
 
 ### Hard Design Principles
+
 1. **100% Local Scraping — Online Radius Strictly Limited to Search:** Scraping, crawling, extraction, stealth, and anti-bot bypass run **100% locally** (no cloud scrape fallback, no `firecrawl_scrape`, no `firecrawl-local` binary). Online MCP services are used **only for web search** (where a massive search index is unavoidable): Exa MCP, Firecrawl MCP (`firecrawl_search`), and TinyFish MCP — exhausting all free keyless tiers before touching paid keys (`EXA_API_KEY`, `FIRECRAWL_API_KEY`, `TINYFISH_API_KEY`).
 2. **100% Pure Bun (Zero Node.js Runtime):**
    - Built exclusively for **Bun `1.4.5+`** (Rust core, SQLite `3.54.1` built-in, native TypeScript, `bun check`, `bun fmt`, `Bun.spawn`, `Bun.file`/`Bun.write`, `Bun.CryptoHasher`, `HTMLRewriter`).
@@ -27,23 +28,25 @@ Build **`obx-scraper`** (CLI command: `obx`, core SDK: `@obx/core` in `pw/`, opt
 ## 2. Verified Upstream Landscape (as of 2026-12-13)
 
 ### 2.1 Core Engine & Driver
-| Component | Legacy (`obscura-local`) | Target (`obx-scraper`) | Key Verified Changes |
-|---|---|---|---|
-| `bun` | `1.x` | **`1.4.5+`** | Rust core rewrite (>535k LOC), 35–48% lower RAM, ~5x lower idle CPU, built-in SQLite `3.54.1`, `bun dedupe`, `bun prune`, `bun why`, `bun fmt`, `bun check`, `bun test --parallel`, `HTMLRewriter`. |
-| `h4ckf0r0day/obscura` | `v0.2.6` | **`v0.2.9`** | **Iframe/child-frame locators & mouse input FIXED** (`v0.2.7` #1479/#1498/#1502, `v0.2.9` #1842/#1850); native fast-path `innerText` + layout/V8 heap reuse (`v0.2.9`); named `--identity`, `--fingerprint-seed`, `--stealth --platform windows\|macos\|linux\|host`; matching Client Hints (`v0.2.8`); `--storage-dir` on `fetch`/`serve`; `networkAlmostIdle`; `Browser.close` clean reply; opt-in Linux `webgl-preview`; official `SHA256SUMS`. |
-| `playwright-core` | `1.63.0` | **`1.66.0`** | Latest stable CDP driver; verified 100% pure-Bun execution in Phase 0. |
+
+| Component             | Legacy (`obscura-local`) | Target (`obx-scraper`) | Key Verified Changes                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | ------------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bun`                 | `1.x`                    | **`1.4.5+`**           | Rust core rewrite (>535k LOC), 35–48% lower RAM, ~5x lower idle CPU, built-in SQLite `3.54.1`, `bun dedupe`, `bun prune`, `bun why`, `bun fmt`, `bun check`, `bun test --parallel`, `HTMLRewriter`.                                                                                                                                                                                                                                                |
+| `h4ckf0r0day/obscura` | `v0.2.6`                 | **`v0.2.9`**           | **Iframe/child-frame locators & mouse input FIXED** (`v0.2.7` #1479/#1498/#1502, `v0.2.9` #1842/#1850); native fast-path `innerText` + layout/V8 heap reuse (`v0.2.9`); named `--identity`, `--fingerprint-seed`, `--stealth --platform windows\|macos\|linux\|host`; matching Client Hints (`v0.2.8`); `--storage-dir` on `fetch`/`serve`; `networkAlmostIdle`; `Browser.close` clean reply; opt-in Linux `webgl-preview`; official `SHA256SUMS`. |
+| `playwright-core`     | `1.63.0`                 | **`1.66.0`**           | Latest stable CDP driver; verified 100% pure-Bun execution in Phase 0.                                                                                                                                                                                                                                                                                                                                                                             |
 
 ### 2.2 Inspiration Verdicts (Pure Local Leverage)
-| Source | Current Version | Architectural Disposition in `obx-scraper` |
-|---|---|---|
-| **Browser-Use** | `1.0.12` | **RETIRE 0.x mechanism.** Upstream deleted 80% of its codebase (DOM serializer & coordinate/index action schema). Scrapers do NOT need button-position awareness during observation. Replace with zero-mutation scoped `ariaSnapshot` + `getByRole`/`getByLabel`/CSS + just-in-time action resolution. |
-| **OpenCode v2 `webfetch`** | local ref (`opencode-v2`) | **ADOPT 4 core HTTP/streaming gems:** (1) `Accept: text/markdown;q=1.0, ...` content negotiation; (2) `cf-mitigated: challenge` (HTTP 403) detection; (3) manual redirect loop (`redirect: "manual"`, max 10 hops, reject `user:pass@`, per-hop SSRF/private-IP check); (4) bounded streaming body collector + zero-DOM streaming `htmlparser2` HTML→Markdown converter. |
-| **Defuddle** | `0.19.13` (MIT) | **BENCHMARK & ADOPT** as main-content/article HTML→Markdown & schema.org metadata compiler (with LinkeDOM, `useAsync: false`, zero egress verified), paired with streaming `htmlparser2` for bulk/full-page fast path. |
-| **Katana** | `v1.9.0` | **ADOPT** traffic-based endpoint classifier (`rest\|graphql\|soap\|xhr`), bounded Acorn AST static JS endpoint recon, **bot-protection block detector** (#2016 — triggers local stealth escalation / identity/platform hints), cross-origin redirect header stripping (#1969), and lazy-load `--max-scroll-steps`. |
-| **Scrapling** | `v0.5.3` | **ADOPT** persistent SQLite element-fingerprint healing (strict, verified targets only; never permissive blind clicks), sitemap XML hardening (bare `&`, leading whitespace), and non-blocking route `fallback()` pattern for ad/tracker filtering. |
-| **Crawl4AI** | `v0.9.6` | **ADOPT** BM25 frontier prioritization for query-guided crawling + single-pass metrics. |
-| **Crawlee** | `v4.0.0` (STABLE) | **ADOPT** durable request lifecycle (`pending → leased → materialized → committed → acknowledged`) in `bun:sqlite` WAL + `extractMicrodata` (schema.org). |
-| **Firecrawl (Local Patterns & Search MCP ONLY)** | `mcp.firecrawl.dev/v2/mcp` + clean-room ideas | **NO cloud scraping / NO `firecrawl-local` binary / NO AGPL code.** Use hosted Firecrawl MCP **strictly for `firecrawl_search`** (keyless → `FIRECRAWL_API_KEY`) inside `obx search` alongside Exa & TinyFish. Clean-room adopt high-concurrency HTTP-first bulk crawl architecture + LLM-free local formats (`highlights`, `redactPII`, `changeTracking`). |
+
+| Source                                           | Current Version                               | Architectural Disposition in `obx-scraper`                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Browser-Use**                                  | `1.0.12`                                      | **RETIRE 0.x mechanism.** Upstream deleted 80% of its codebase (DOM serializer & coordinate/index action schema). Scrapers do NOT need button-position awareness during observation. Replace with zero-mutation scoped `ariaSnapshot` + `getByRole`/`getByLabel`/CSS + just-in-time action resolution.                                                                   |
+| **OpenCode v2 `webfetch`**                       | local ref (`opencode-v2`)                     | **ADOPT 4 core HTTP/streaming gems:** (1) `Accept: text/markdown;q=1.0, ...` content negotiation; (2) `cf-mitigated: challenge` (HTTP 403) detection; (3) manual redirect loop (`redirect: "manual"`, max 10 hops, reject `user:pass@`, per-hop SSRF/private-IP check); (4) bounded streaming body collector + zero-DOM streaming `htmlparser2` HTML→Markdown converter. |
+| **Defuddle**                                     | `0.19.13` (MIT)                               | **BENCHMARK & ADOPT** as main-content/article HTML→Markdown & schema.org metadata compiler (with LinkeDOM, `useAsync: false`, zero egress verified), paired with streaming `htmlparser2` for bulk/full-page fast path.                                                                                                                                                   |
+| **Katana**                                       | `v1.9.0`                                      | **ADOPT** traffic-based endpoint classifier (`rest\|graphql\|soap\|xhr`), bounded Acorn AST static JS endpoint recon, **bot-protection block detector** (#2016 — triggers local stealth escalation / identity/platform hints), cross-origin redirect header stripping (#1969), and lazy-load `--max-scroll-steps`.                                                       |
+| **Scrapling**                                    | `v0.5.3`                                      | **ADOPT** persistent SQLite element-fingerprint healing (strict, verified targets only; never permissive blind clicks), sitemap XML hardening (bare `&`, leading whitespace), and non-blocking route `fallback()` pattern for ad/tracker filtering.                                                                                                                      |
+| **Crawl4AI**                                     | `v0.9.6`                                      | **ADOPT** BM25 frontier prioritization for query-guided crawling + single-pass metrics.                                                                                                                                                                                                                                                                                  |
+| **Crawlee**                                      | `v4.0.0` (STABLE)                             | **ADOPT** durable request lifecycle (`pending → leased → materialized → committed → acknowledged`) in `bun:sqlite` WAL + `extractMicrodata` (schema.org).                                                                                                                                                                                                                |
+| **Firecrawl (Local Patterns & Search MCP ONLY)** | `mcp.firecrawl.dev/v2/mcp` + clean-room ideas | **NO cloud scraping / NO `firecrawl-local` binary / NO AGPL code.** Use hosted Firecrawl MCP **strictly for `firecrawl_search`** (keyless → `FIRECRAWL_API_KEY`) inside `obx search` alongside Exa & TinyFish. Clean-room adopt high-concurrency HTTP-first bulk crawl architecture + LLM-free local formats (`highlights`, `redactPII`, `changeTracking`).              |
 
 ---
 
@@ -94,6 +97,7 @@ obx-scraper/
 ## 4. Core Architecture Deep Dive
 
 ### 4.1 Single Operation State Machine (`pw` owns everything, CLI only parses & presents)
+
 ```text
 validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.2.9 stealth escalation)
          -> execute requested actions (at-most-once) -> capture bounded source
@@ -102,11 +106,13 @@ validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.2.9 ste
          -> project/transform (markdown, highlights, schema JSON, microdata, diff, redactPII, endpoints)
          -> commit receipt/artifacts -> present
 ```
+
 - **One global `timeout` budget** (default 30s) per operation; no timeout replenishment on retries.
 - **Typed outcome contract (`ok | partial | failed`)** across every consumer (`get`, `batch`, `crawl`, `search --fetch`, `openPage`, and OpenCode Code Mode plugin).
 - **Exit codes (CLI):** `0` complete success, `1` transport/runtime/all-items failure, `2` usage/validation error, `3` partial/quality failure or mixed batch. `--inspect` shows failed/partial payload without faking exit 0.
 
 ### 4.2 High-Speed Local Bulk Scraper & Maximum Built-in Bypass Leverage
+
 - **Gear 1 — HTTP-First Concurrent Pool (default for `get`, `batch`, `crawl`, `map`):**
   - High-concurrency Bun `fetch` pool (configurable, e.g. 16–32 concurrent HTTP workers with per-host pacing).
   - Sends `Accept: text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1`.
@@ -125,22 +131,27 @@ validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.2.9 ste
     - Optional ad/tracker blocking via non-blocking route `fallback()` (Scrapling `playwright-blocker` pattern) to speed up heavy JS pages without breaking route handlers.
 
 ### 4.3 Two-Gear Content Compiler
+
 - **Fast Streaming Path (`htmlparser2`, inspired by OpenCode v2 `html-markdown.ts`):** O(N) streaming, zero DOM allocation, 10k depth guard, UTF-8 byte-safe cap — ideal for bulk static crawls and full-document mode.
 - **Main-Content / Article Path (`Defuddle 0.19.13` + `LinkeDOM`):** Benchmarked in Phase 2 against fixture corpus (precision/recall, metadata coverage, RSS & p95 latency) with `useAsync: false` and verified zero egress.
 - **Shared GFM Block Model (`marked` lexer):** Powers BM25 `highlights` (multilingual/CJK-safe, complete code fences & table rows with headers), `redactPII`, and `changeTracking` diffs.
 
 ### 4.4 Semantic Targets & Strict Action Execution (Post-Browser-Use Paradigm)
+
 - **Zero DOM mutation:** No `data-obscura-idx` or `data-obscura-heal` attributes injected into target pages (preserves stealth!).
 - **Observation (`observe`):** Scoped `ariaSnapshot` (main frame + child frames verified in Phase 0) returning compact YAML + ephemeral target recipes (invalidated on navigation/epoch change).
 - **Strict Healing:** On primary selector failure, look up verified fingerprint in `bun:sqlite` (scoped by exact origin + route + action kind + identity partition), re-verify uniqueness & visibility before dispatch. Never store secrets/filled values.
 - **At-Most-Once Mutating Actions:** Once a mutating dispatch may have fired, never auto-retry or try alternate healed targets; emit `ACTION_UNCERTAIN` with explicit receipt.
 
 ### 4.5 Durable SQLite State (`bun:sqlite` WAL)
+
 - Default location: `$XDG_STATE_HOME/obx/state.sqlite` (owner-only `0700` dir / `0600` file, `WAL`, `synchronous=FULL`, short sync transactions — never `await` inside a transaction).
 - Stores: crawl/batch frontier (`pending → leased → materialized → committed → acknowledged`), stable result receipts (crash-safe resume), verified target fingerprints (30-day TTL, 1,000-entry cap), and opt-in freshness cache.
 
 ### 4.6 Multi-Engine Search (`obx search`) — Max-Free-First Chain (Online Radius = Search Only)
+
 Locked default fallback chain (exhaust all free keyless MCP tiers before touching paid API keys):
+
 ```text
 1. Exa MCP (keyless)          -> https://mcp.exa.ai/mcp (web_search_exa)
 2. Firecrawl MCP (keyless)    -> https://mcp.firecrawl.dev/v2/mcp (firecrawl_search)
@@ -151,36 +162,46 @@ Locked default fallback chain (exhaust all free keyless MCP tiers before touchin
 7. DuckDuckGo (local)         -> zero-key fallback
 8. SearXNG (local/configured) -> when SEARXNG_URL is set
 ```
+
 - `--engine <exa|firecrawl|tinyfish|ddg|searxng>` pins a provider (keyless → keyed within that provider, no cross-engine fallback).
 - `--no-fallback` stops after the first level.
 - Shared Unicode/CJK BM25 reranker + `--fetch never|auto|always` calling the 100% local `pw` operation core.
 
 ### 4.7 OpenCode v2 Code Mode Evolution (`~/.config/opencode/plugins/obx-get.ts`)
+
 Based on direct inspection of `opencode-v2` (`packages/core/src/codemode/tool.ts` & `instructions.ts`) and `~/.config/opencode/plugins/obx-get.ts`:
 
 **Current limitations of `obx-get.ts`:**
+
 - Spawns a brand new OS process (`node:child_process.spawn("obx", ...)`) per call — parallel `Promise.allSettled` in Code Mode spawns N Bun processes and up to N Obscura servers.
 - Returns unstructured text `{ content }` only — agents in Code Mode JS scripts cannot programmatically filter structured fields (`links`, `metadata`, `highlights`, `json`, `status`).
 - Exposes only `tools.obx.get` without `codemode: { pinned: true, idempotent: true }`.
 
 **Target upgrade powered by `@obx/core` (Phase 4/5):**
+
 1. **In-Process Zero-Spawn Runtime:** Since OpenCode v2 runs on Bun, the plugin imports `@obx/core` directly in-process with **one lazy shared `createRuntime()`** (1 HTTP pool + 1 shared Obscura CDP lease, automatic idle cleanup) — zero `spawn("obx")`, zero `node:child_process`.
 2. **Structured `output` + `content` for Code Mode JS Composition:**
    - Every `tools.obx.*` call returns both typed `output` (for JS chaining/filtering inside persistent Code Mode REPL variables) and concise `content`.
    - Agents can compose full pipelines in a single `execute` script:
      ```ts
      const { results } = await tools.obx.search({ query: "topic", top: 5 });
-     const pages = await tools.obx.batch({ urls: results.map(r => r.url), query: "key terms" });
-     return pages.filter(p => p.ok).map(p => ({ url: p.url, highlights: p.highlights }));
+     const pages = await tools.obx.batch({
+       urls: results.map((r) => r.url),
+       query: "key terms",
+     });
+     return pages
+       .filter((p) => p.ok)
+       .map((p) => ({ url: p.url, highlights: p.highlights }));
      ```
 3. **Code Mode Tool Surface (`namespace: "obx"`):**
    - `tools.obx.get` — `codemode: { pinned: true, idempotent: true }` (`url`, `format`, `query`, `schema`, `onlyMainContent`, `timeout`; keeps `webfetch` permission parity!).
    - `tools.obx.search` — `codemode: { pinned: true, idempotent: true }` (Max-Free-First chain).
    - `tools.obx.map` — `codemode: { idempotent: true }` (fast sitemap/link discovery).
    - `tools.obx.batch` — `codemode: { idempotent: true }` (parallel multi-URL fetch sharing 1 runtime).
-   - *(Heavy stateful crawls/shots/interactive flows remain on `obx` CLI or opt-in background Code Mode jobs.)*
+   - _(Heavy stateful crawls/shots/interactive flows remain on `obx` CLI or opt-in background Code Mode jobs.)_
 
 ### 4.8 Dependency Hygiene Policy (Bun 1.4.5 Native Tooling)
+
 - Every dependency added with `bun add --exact` (no floating minor/patch drift).
 - After any dependency change: run `bun why <pkg>` to verify zero duplicate versions, followed by `bun run deps:clean` (`bun dedupe && bun prune`) and `bun check`.
 - Keep dependency footprint minimal: only `playwright-core`, `htmlparser2`, `marked`, `acorn`, and (if benchmark wins) `defuddle` + `linkedom`. Zero Node-only polyfills, zero Python/Docker runtimes.
@@ -192,6 +213,7 @@ Based on direct inspection of `opencode-v2` (`packages/core/src/codemode/tool.ts
 Every phase is dispatched to OpenCode **`xingchi-codex/gpt-6.3-astra#medium`** with explicit briefs, then audited by Antigravity (verifying only gaps/untested deliverables).
 
 ### Phase 0 — Engine Bootstrap & Empirical Probe (`Bun 1.4.5` + `obscura v0.2.9` + `playwright-core 1.66.0`)
+
 - Implement `scripts/install-obscura.ts` using pure Bun APIs (`fetch`, `Bun.write`, `Bun.CryptoHasher` for `SHA256SUMS`, `Bun.spawn` for archive extraction) supporting OS/arch detection + `--variant stealth|no-render-stealth|webgl-preview`.
 - Install `playwright-core@1.66.0` via `bun install`, verify `bun dedupe && bun prune`, download `obscura v0.2.9`.
 - Port & run `native-probe` (pure Bun, zero Node!) to verify:
@@ -202,30 +224,35 @@ Every phase is dispatched to OpenCode **`xingchi-codex/gpt-6.3-astra#medium`** w
 - **Exit Gate:** `bun run setup` passes checksum verification; `bun check` clean; `native-probe` & dense-page benchmarks recorded with zero Node usage.
 
 ### Phase 1 — Engine Adapter, HTTP Fast-Path & Single Operation Core
+
 - Build `pw/src/engine/` (binary locator, PID-scoped `Bun.spawn` lifecycle, single shared CDP connection lease, native actions, `semantics.ts` with main + child frame support per Phase 0 proof, v0.2.9 `--identity`/`--fingerprint-seed`/`--platform`/`--storage-dir`).
 - Build `pw/src/acquire/` (OpenCode v2-inspired HTTP fast-path: `Accept: text/markdown`, manual redirect + SSRF guard, bounded streaming body, `cf-mitigated` + Katana bot-block detector, selective Obscura stealth escalation).
 - Build `pw/src/runtime/` (global deadline, typed result contract, `createRuntime()`).
 - **Exit Gate:** `bun check` clean; engine lifecycle, ownership, HTTP negotiation, redirect/SSRF, and escalation tests pass with zero leaked processes.
 
 ### Phase 2 — Two-Gear Content Compiler, Quality & Transformations
+
 - Implement streaming `htmlparser2` HTML→Markdown (`content/html-stream.ts`).
 - Benchmark **Defuddle `0.19.13`** (with LinkeDOM, `useAsync: false`, zero egress) vs streaming converter on a labeled fixture corpus (article, docs, dense app, tables, code blocks, CJK).
 - Implement unified `quality.ts` (transport vs document size provenance, thin-shell rules, schema validity), `bm25.ts` (Unicode/CJK), `projections.ts` (`highlights`, `redactPII`, `structured` CSS/table/microdata), and `diff.ts` (`changeTracking`).
 - **Exit Gate:** Zero required-content regressions on corpus; compiler latency & RSS within budget; `bun dedupe && bun prune` clean; all quality/projection/diff tests green.
 
 ### Phase 3 — Semantic Targets, SQLite State, High-Speed Bulk Crawler & Reconnaissance
+
 - Implement `state/` (`bun:sqlite` WAL database, receipts, cache, verified target hints).
 - Implement `targets/` (`observe`, strict `resolve`, persistent `fingerprint` healing, at-most-once action receipts — zero `dom-indexer` / zero `data-obscura-idx`).
 - Implement `jobs/` (high-concurrency HTTP-first `batch` & `crawl` with SQLite durable frontier, BM25 prioritization, crash-resume, streaming async iterables) and `discovery/` (`sitemaps` hardened, `links`, Katana-style traffic `endpoints` classifier + bounded Acorn AST JS recon).
 - **Exit Gate:** Crash-injection resume tests pass; 100-page local fixture bulk crawl benchmark beats legacy `obscura-local` on speed & peak RSS; hardening tests green.
 
 ### Phase 4 — Max-Free-First Search (Exa + Firecrawl + TinyFish MCP), Complete `obx` CLI & Code Mode Plugin Spec
+
 - Implement `discovery/search.ts` with locked **Max-Free-First** chain (`Exa keyless → Firecrawl keyless → TinyFish keyless → Exa keyed → Firecrawl keyed → TinyFish keyed → DDG → SearXNG`), using Firecrawl MCP strictly for `firecrawl_search` (zero cloud scraping).
 - Implement full `cli/` (`get`, `crawl`, `search`, `map`, `batch`, `shot`, `engine`, `identity`, `doctor`) + `bin/obx` + `cli/SKILL.md`.
 - Write `docs/OPENCODE-CODEMODE.md` + ready-to-test in-process Code Mode plugin adapter for `~/.config/opencode/plugins/obx-get.ts` (keeping `webfetch` permission parity; only installed/swapped when owner approves).
 - **Exit Gate:** Full CLI contract suite (T1–T15+ equivalents) green; zero leftover processes; A/B head-to-head benchmark vs `~/obscura-local`.
 
 ### Phase 5 — Public GitHub Polish & Release Readiness
+
 - Write polished `README.md`, `LICENSE`, `.env.example`, and clean `docs/`.
 - Audit repo: zero binaries, zero Node.js references, zero secrets/PII, clean `bun check` + `bun fmt` + `bun run deps:clean` + fresh-clone simulation (`bun install && bun run setup && bun test`).
 
