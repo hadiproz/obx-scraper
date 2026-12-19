@@ -2,10 +2,30 @@ import type { AcquiredSource, AcquisitionMode } from "../acquire/source";
 import type { ActionReceipt } from "../engine/actions";
 import { ObxError } from "./deadline";
 import type { PageRead, Projection } from "./project";
+import { redactUrlPII } from "../content/projections";
 
 interface Issue {
   code: string;
   message: string;
+}
+const transportCauses: Record<string, string> = {
+  ECONNREFUSED: "Connection refused",
+  ENOTFOUND: "Host not found",
+  ETIMEDOUT: "Connection timed out",
+  ECONNRESET: "Connection reset",
+};
+function transportCause(error: unknown): string | undefined {
+  const seen = new Set<object>();
+  while (error && typeof error === "object" && !seen.has(error)) {
+    seen.add(error);
+    if (
+      "code" in error &&
+      typeof error.code === "string" &&
+      Object.hasOwn(transportCauses, error.code)
+    )
+      return transportCauses[error.code];
+    error = "cause" in error ? error.cause : undefined;
+  }
 }
 export interface ScrapeResult {
   version: 1;
@@ -42,6 +62,7 @@ export function outcome(
   warnings: string[],
   source?: PageRead,
   error?: unknown,
+  redactUrls = false,
 ): ScrapeResult {
   const errors: Issue[] = [];
   if (error instanceof ObxError)
@@ -49,7 +70,8 @@ export function outcome(
   else if (!source)
     errors.push({
       code: "ACQUISITION_FAILED",
-      message: "Unable to acquire the requested source",
+      message:
+        transportCause(error) ?? "Unable to acquire the requested source",
     });
   if (source?.status && source.status >= 400)
     errors.push({ code: "HTTP_ERROR", message: `HTTP ${source.status}` });
@@ -65,7 +87,8 @@ export function outcome(
         code: receipt.error,
         message: `${receipt.kind} ${receipt.status}`,
       });
-  if (source?.truncated) warnings.push("SOURCE_TRUNCATED");
+  if (source?.truncated)
+    warnings.push(source.quality.reason ?? "SOURCE_TRUNCATED");
   else if (source?.quality.state === "partial" && source.quality.reason)
     warnings.push(source.quality.reason);
   const state =
@@ -78,8 +101,11 @@ export function outcome(
     version: 1,
     state,
     ok: state === "ok",
-    requestedUrl,
-    finalUrl: source?.finalUrl ?? null,
+    requestedUrl: redactUrls ? redactUrlPII(requestedUrl) : requestedUrl,
+    finalUrl:
+      source && redactUrls
+        ? redactUrlPII(source.finalUrl)
+        : (source?.finalUrl ?? null),
     status: source?.status ?? null,
     acquisitionMode: source?.mode ?? null,
     quality: source?.quality,

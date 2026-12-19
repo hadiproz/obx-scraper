@@ -1,5 +1,21 @@
 import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { StateDatabase } from "@obx/core";
 import { createObxCodeModeTools } from "../src/opencode-adapter";
+
+function assertJsonValue(value: unknown, path = "$" ): void {
+  expect(value).not.toBeUndefined();
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "number") expect(Number.isFinite(value)).toBe(true);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertJsonValue(item, `${path}[${index}]`));
+    return;
+  }
+  for (const [key, item] of Object.entries(value))
+    assertJsonValue(item, `${path}.${key}`);
+}
 
 test("Code Mode gates requests before execution and returns composable output", async () => {
   let requests = 0;
@@ -61,11 +77,199 @@ test("Code Mode gates requests before execution and returns composable output", 
     expect(approved).not.toContain(base + "/a#fragment");
     const result = await call("search", { query: "apple", engine: "exa" });
     expect(result.output).toMatchObject({ level: "exa-keyless" });
-    const batch = await call("batch", { urls: [base + "/a", base + "/b"] });
-    expect(batch.output).toMatchObject([
-      { url: base + "/a" },
-      { url: base + "/b" },
+    const batch = await call("batch", {
+      urls: [base + "/a", base + "/b"],
+      runId: "adapter-batch",
+      runTimeoutMs: 5000,
+    });
+    expect(batch.output).toMatchObject({
+      runId: "adapter-batch",
+      status: { counts: { total: 2, ok: 2, partial: 0, failed: 0 } },
+      items: [
+        { index: 0, recordId: expect.any(String), url: base + "/a" },
+        { index: 1, recordId: expect.any(String), url: base + "/b" },
+      ],
+    });
+    for (const output of [page.output, map.output, result.output, batch.output])
+      assertJsonValue(output);
+  } finally {
+    if (old === undefined) delete Bun.env.EXA_MCP_URL;
+    else Bun.env.EXA_MCP_URL = old;
+    await obx.close();
+    server.stop(true);
+  }
+});
+
+test("Code Mode batch retains safe actionable transport errors", async () => {
+  const statePath = `/tmp/opencode/obx-adapter-errors-${crypto.randomUUID()}.sqlite`;
+  const obx = createObxCodeModeTools({ allowPrivateNetwork: true, statePath });
+  const tools = obx.tools({ async assert() {} });
+  const tool = tools.find((tool) => tool.name === "batch")!;
+  try {
+    const result = await tool.execute(
+      { urls: ["http://127.0.0.1:1/"] },
+      { sessionID: "s", messageID: "m", id: "t" },
+    );
+    expect(result.output).toMatchObject({
+      runId: expect.any(String),
+      status: { counts: { total: 1, failed: 1 } },
+      items: [
+        {
+          index: 0,
+          recordId: expect.any(String),
+          state: "failed",
+          errors: [{ code: "ACQUISITION_FAILED", message: "Connection refused" }],
+        },
+      ],
+    });
+    const get = tools.find((candidate) => candidate.name === "get")!;
+    await expect(
+      get.execute(
+        { url: "http://127.0.0.1:1/" },
+        { sessionID: "s", messageID: "m", id: "get" },
+      ),
+    ).rejects.toThrow(
+      "[ACQUISITION_FAILED] Connection refused (http://127.0.0.1:1/)",
+    );
+    const state = new StateDatabase(statePath);
+    try {
+      expect(
+        state.db.query("SELECT state,outcome FROM requests").all(),
+      ).toEqual([{ state: "acknowledged", outcome: "failed" }]);
+    } finally {
+      state.close();
+    }
+  } finally {
+    await obx.close();
+    for (const suffix of ["", "-wal", "-shm"])
+      rmSync(statePath + suffix, { force: true });
+  }
+});
+
+test("oversized batch responses remain unacknowledged", async () => {
+  const limit = 5 * 1024 * 1024;
+  const body = "x".repeat(limit);
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return new Response(body, {
+        headers: {
+          "content-length": String(limit),
+          "content-type": "text/plain",
+        },
+      });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const statePath = `${Bun.env.TMPDIR || "/tmp"}/obx-adapter-${crypto.randomUUID()}.sqlite`;
+  const obx = createObxCodeModeTools({
+    allowPrivateNetwork: true,
+    statePath,
+  });
+  const tool = obx
+    .tools({ async assert() {} })
+    .find((candidate) => candidate.name === "batch")!;
+  try {
+    await expect(
+      tool.execute(
+        { urls: [base] },
+        { sessionID: "s", messageID: "m", id: "t" },
+      ),
+    ).rejects.toThrow("RESPONSE_TOO_LARGE");
+  } finally {
+    await obx.close();
+    server.stop(true);
+  }
+  const state = new StateDatabase(statePath);
+  try {
+    expect(state.db.query("SELECT state,outcome FROM requests").all()).toEqual([
+      { state: "committed", outcome: "ok" },
     ]);
+  } finally {
+    state.close();
+    rmSync(statePath, { force: true });
+    rmSync(statePath + "-wal", { force: true });
+    rmSync(statePath + "-shm", { force: true });
+  }
+});
+
+test("Code Mode rejects aborted get, map, search, and batch calls", async () => {
+  const obx = createObxCodeModeTools({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const tools = obx.tools({ async assert() {} });
+  const controller = new AbortController();
+  controller.abort();
+  const context = {
+    sessionID: "s",
+    messageID: "m",
+    id: "t",
+    signal: controller.signal,
+  };
+  const input = {
+    get: { url: "http://127.0.0.1/" },
+    map: { url: "http://127.0.0.1/" },
+    search: { query: "anything" },
+    batch: { urls: ["http://127.0.0.1/"] },
+  };
+  try {
+    for (const [name, value] of Object.entries(input)) {
+      const tool = tools.find((candidate) => candidate.name === name)!;
+      await expect(tool.execute(value, context)).rejects.toThrow();
+    }
+  } finally {
+    await obx.close();
+  }
+});
+
+test("Code Mode propagates aborts through active get, map, search, and batch calls", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      await Bun.sleep(500);
+      if (new URL(request.url).pathname === "/mcp")
+        return Response.json({
+          id: 1,
+          result: { structuredContent: { results: [] } },
+        });
+      return new Response("<html><body><main>Slow</main></body></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const old = Bun.env.EXA_MCP_URL;
+  Bun.env.EXA_MCP_URL = base + "/mcp";
+  const obx = createObxCodeModeTools({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const tools = obx.tools({ async assert() {} });
+  const inputs = {
+    get: { url: base + "/get" },
+    map: { url: base + "/map" },
+    search: { query: "slow", engine: "exa" },
+    batch: { urls: [base + "/batch"] },
+  };
+  try {
+    for (const [name, input] of Object.entries(inputs)) {
+      const controller = new AbortController();
+      const start = performance.now();
+      const pending = tools
+        .find((candidate) => candidate.name === name)!
+        .execute(input, {
+          sessionID: "s",
+          messageID: "m",
+          id: "t",
+          signal: controller.signal,
+        });
+      setTimeout(() => controller.abort(), 50);
+      await expect(pending).rejects.toThrow();
+      expect(performance.now() - start).toBeLessThan(300);
+    }
   } finally {
     if (old === undefined) delete Bun.env.EXA_MCP_URL;
     else Bun.env.EXA_MCP_URL = old;

@@ -3,8 +3,10 @@ import {
   bool,
   browser,
   display,
+  fetchOptions,
   format,
   number,
+  optionHelp,
   parse,
   single,
   str,
@@ -14,11 +16,20 @@ import { pageExit } from "../lib/exit";
 import { usage } from "../lib/out";
 import { pageData, present, stringify } from "../lib/present";
 
-export const help = `obx get <url> [--format markdown|text|html|rawHtml|json] [--full] [--query q]
-  --schema JSON --tables --microdata --redact-pii --diff file --save-baseline file
-  --js --identity name --platform windows|macos|linux|host --fingerprint-seed seed
-  --storage-dir dir --proxy url --max-scroll-steps n --block-trackers --stealth|--no-stealth
-  --inspect -o|--out file --out-dir dir --max-chars n --timeout ms --allow-private-network --json --quiet --verbose`;
+const options = {
+  ...display,
+  ...browser,
+  ...fetchOptions,
+  schema: str,
+  tables: bool,
+  microdata: bool,
+  diff: str,
+  "save-baseline": str,
+  "max-scroll-steps": str,
+  "block-trackers": bool,
+  inspect: bool,
+};
+export const help = optionHelp("obx get <url>", options);
 function schema(value: unknown): asserts value is Schema {
   if (
     !value ||
@@ -39,23 +50,7 @@ function schema(value: unknown): asserts value is Schema {
   }
 }
 export async function run(args: string[]) {
-  const { positionals, values: f } = parse(args, {
-    ...display,
-    ...browser,
-    format: str,
-    full: bool,
-    query: str,
-    schema: str,
-    tables: bool,
-    microdata: bool,
-    "redact-pii": bool,
-    diff: str,
-    "save-baseline": str,
-    js: bool,
-    "max-scroll-steps": str,
-    "block-trackers": bool,
-    inspect: bool,
-  });
+  const { positionals, values: f } = parse(args, options);
   const url = single(positionals);
   let fields: Schema | undefined, baseline: Snapshot | undefined;
   if (f.schema) {
@@ -120,6 +115,7 @@ export async function run(args: string[]) {
       exit,
       data,
       text,
+      binary: payload instanceof Uint8Array,
       warnings: result.warnings,
       error: exit
         ? (result.errors[0] ?? {

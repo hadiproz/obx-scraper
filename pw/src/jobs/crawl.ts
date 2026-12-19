@@ -8,7 +8,12 @@ import { ObxError, positive } from "../runtime/deadline";
 import type { ScrapeRequest } from "../runtime/request";
 import type { ScrapeResult } from "../runtime/result";
 import { Receipts } from "../state/receipts";
-import { job, type JobOptions, type JobRuntime } from "./frontier";
+import {
+  job,
+  validateJobOptions,
+  type JobOptions,
+  type JobRuntime,
+} from "./frontier";
 
 export interface CrawlRequest
   extends
@@ -72,6 +77,10 @@ export function resumeCrawl(
 }
 
 export function crawl(runtime: JobRuntime, request: CrawlRequest) {
+  validateJobOptions(request);
+  positive(request.maxPages ?? 100, "maxPages");
+  const requestedDepth = request.maxDepth ?? 5;
+  if (requestedDepth !== 0) positive(requestedDepth, "maxDepth");
   const {
     runId,
     concurrency,
@@ -87,8 +96,6 @@ export function crawl(runtime: JobRuntime, request: CrawlRequest) {
     ...options
   } = request;
   const start = normalizeUrl(validateUrl(url, true).href)!;
-  positive(maxPages, "maxPages");
-  if (maxDepth !== 0) positive(maxDepth, "maxDepth");
   const config = JSON.stringify(
     {
       start,

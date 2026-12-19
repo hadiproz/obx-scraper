@@ -48,8 +48,10 @@ export function saveResult(
   key: string,
   result: ScrapeResult,
 ) {
-  if (result.state === "ok" && !result.source.truncated)
+  if (result.state === "ok" && !result.source.truncated) {
     state.db
       .query("INSERT OR REPLACE INTO cache VALUES (?,?,?)")
       .run(key, Date.now(), new Uint8Array(serialize(result)));
+    state.maybePrune();
+  }
 }

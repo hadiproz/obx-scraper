@@ -13,6 +13,8 @@ export function createConnection(options: ConnectionOptions = {}) {
     cdpConnections = 0,
     users = 0;
   let shared: Promise<Browser> | undefined;
+  let generation = 0;
+  let sharedGeneration = 0;
   let server: Awaited<ReturnType<typeof startObscura>> | undefined;
   let idle: ReturnType<typeof setTimeout> | undefined;
   let closing: Promise<void> | undefined;
@@ -21,49 +23,78 @@ export function createConnection(options: ConnectionOptions = {}) {
   const borrowedPages = new Set<Page>();
   const closed = new AbortController();
 
+  async function bounded(task: Promise<unknown>, timeoutMs: number) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      task.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
   function assertOpen() {
     if (closed.signal.aborted)
       throw new ObxError("RUNTIME_CLOSED", "Runtime is closed");
   }
 
-  async function connect(deadline: Deadline) {
+  async function connect(deadline: Deadline, currentGeneration: number) {
     await stopping;
     assertOpen();
     if (options.browser) return options.browser;
     const startup = new Deadline(deadline.timeout(), closed.signal);
     const { chromium } = await import("playwright-core");
-    server = await startObscura(options, startup);
+    const ownedServer = await startObscura(options, startup);
+    server = ownedServer;
     browserSpawns++;
     try {
-      const browser = await chromium.connectOverCDP(server.endpoint, {
+      const browser = await chromium.connectOverCDP(ownedServer.endpoint, {
         timeout: startup.timeout(),
       });
       cdpConnections++;
+      browser.on("disconnected", () => void invalidate(currentGeneration));
+      void ownedServer.exited.then(() => invalidate(currentGeneration));
+      if (
+        currentGeneration !== sharedGeneration ||
+        !browser.isConnected() ||
+        ownedServer.pid !== server?.pid
+      ) {
+        await browser.close().catch(() => {});
+        await ownedServer.stop();
+        throw new ObxError("CONNECTION_LOST", "Browser disconnected during startup");
+      }
       return browser;
     } catch (error) {
-      await server.stop();
-      server = undefined;
+      await ownedServer.stop();
+      if (server === ownedServer) server = undefined;
       throw error;
     }
   }
 
-  function disconnect() {
+  function invalidate(currentGeneration = sharedGeneration) {
+    if (currentGeneration !== sharedGeneration) return stopping;
     const current = shared;
     shared = undefined;
-    if (!current) return stopping;
+    sharedGeneration = ++generation;
+    const ownedServer = server;
+    server = undefined;
+    if (!current && !ownedServer) return stopping;
     stopping = (async () => {
-      const browser = await current.catch(() => undefined);
+      const browser = await current?.catch(() => undefined);
       if (browser && !options.browser) {
-        await Promise.race([browser.close().catch(() => {}), Bun.sleep(200)]);
+        await bounded(browser.close(), 200);
       }
-      await server?.stop();
-      server = undefined;
+      if (ownedServer) await bounded(ownedServer.stop(), 300);
     })();
     return stopping;
   }
 
+  const disconnect = () => invalidate();
+
   async function closePage(page: Page) {
-    if (ownedPages.delete(page)) await page.close().catch(() => {});
+    if (ownedPages.delete(page))
+      await bounded(page.close(), 200);
   }
 
   async function acquire(deadline: Deadline, borrowed = options.page) {
@@ -98,12 +129,41 @@ export function createConnection(options: ConnectionOptions = {}) {
     try {
       if (!page) {
         if (!shared) {
-          const starting = (shared = connect(deadline));
+          sharedGeneration = ++generation;
+          const currentGeneration = sharedGeneration;
+          const starting = (shared = connect(deadline, currentGeneration));
           void starting.catch(() => {
-            if (shared === starting) shared = undefined;
+            if (shared === starting) {
+              shared = undefined;
+              sharedGeneration = ++generation;
+            }
           });
         }
-        const browser = await deadline.run(() => shared!);
+        let browser: Browser;
+        try {
+          browser = await deadline.run(() => shared!);
+          if (!browser.isConnected()) {
+            await invalidate(sharedGeneration);
+            throw new ObxError("CONNECTION_LOST", "Browser is disconnected");
+          }
+        } catch (error) {
+          if (error instanceof ObxError && error.code === "CONNECTION_LOST") {
+            if (deadline.remainingMs()) {
+              if (!shared) {
+                sharedGeneration = ++generation;
+                const starting = (shared = connect(deadline, sharedGeneration));
+                void starting.catch(() => {
+                  if (shared === starting) {
+                    shared = undefined;
+                    sharedGeneration = ++generation;
+                  }
+                });
+              }
+              browser = await deadline.run(() => shared!);
+              if (!browser.isConnected()) throw error;
+            } else throw error;
+          } else throw error;
+        }
         assertOpen();
         const context = browser.contexts()[0];
         page = await deadline.run(async () => {

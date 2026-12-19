@@ -6,9 +6,24 @@ export function isCloudflareChallenge(status: number, headers: Headers) {
 }
 
 export function isBotBlock(html: string) {
-  return /cf-chl-|cf-turnstile|__cf_chl|\/cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|px-captcha|perimeterx|captcha-delivery\.com|datadome|akamai bot manager|errors\.edgesuite\.net|verify (?:that )?you(?:'re| are) (?:a )?human|(?:solve|complete) (?:the |this )?captcha|<title[^>]*>\s*(?:captcha|just a moment|attention required!)/i.test(
-    html,
-  );
+  const explicitChallenge =
+    /cf-chl-|cf-turnstile|__cf_chl|\/cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|px-captcha|captcha-delivery\.com|verify (?:that )?you(?:'re| are) (?:a )?human|(?:solve|complete) (?:the |this )?captcha|<title[^>]*>\s*(?:captcha|just a moment|attention required!)/i.test(
+      html,
+    );
+  if (explicitChallenge) return true;
+  const vendorChallenge =
+    /(?:datadome|perimeterx|akamai bot manager|errors\.edgesuite\.net)/i.test(
+      html,
+    ) &&
+    /(?:challenge|captcha|automated (?:request|traffic)|access denied|verify you are human)/i.test(
+      html,
+    );
+  const compactInterstitial =
+    html.length < 20_000 &&
+    /<title[^>]*>[^<]*(?:access denied|security check|checking your browser|request blocked)[^<]*<\/title>/i.test(
+      html,
+    );
+  return vendorChallenge || compactInterstitial;
 }
 
 export { isThinShell } from "../content/quality";

@@ -45,6 +45,7 @@ export async function openBrowserPage(
   const url = validateUrl(request.url, allowPrivate);
   await resolveTarget(url, allowPrivate, deadline);
   const { page, release } = await connection.acquire(deadline, request.page);
+  const owned = !request.page && !config.page;
   let closed: Promise<void> | undefined;
   let status: number | null = null;
   function check() {
@@ -66,9 +67,24 @@ export async function openBrowserPage(
       await route.abort().catch(() => {});
     }
   }
+  async function bounded(task: Promise<unknown>, timeoutMs = 250) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      task.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  const cancelPage = () => {
+    if (owned) void bounded(page.close(), 150);
+  };
+  deadline.signal().addEventListener("abort", cancelPage, { once: true });
   async function cleanup() {
-    await page.unroute("**/*", guard).catch(() => {});
-    await release();
+    deadline.signal().removeEventListener("abort", cancelPage);
+    await bounded(page.unroute("**/*", guard));
+    await bounded(release());
   }
   const lease: PageLease = {
     async shot({ pdf, fullPage, waitMs }) {
@@ -103,10 +119,12 @@ export async function openBrowserPage(
       options: SemanticOptions & { recipes?: T } = {},
     ) {
       check();
-      const result = await observePage(page, {
-        ...options,
-        timeout: Math.min(options.timeout ?? Infinity, deadline.timeout()),
-      });
+      const result = await deadline.run(() =>
+        observePage(page, {
+          ...options,
+          timeout: Math.min(options.timeout ?? Infinity, deadline.timeout()),
+        }),
+      );
       return (options.recipes ? result : result.snapshot) as T extends true
         ? Observation
         : string;
@@ -139,10 +157,12 @@ export async function openBrowserPage(
     await deadline.run(() => page.route("**/*", guard));
     if (request.viewport)
       await deadline.run(() => page.setViewportSize(request.viewport!));
-    const response = await page.goto(url.href, {
-      timeout: deadline.timeout(),
-      waitUntil: request.waitUntil ?? "load",
-    });
+    const response = await deadline.run(() =>
+      page.goto(url.href, {
+        timeout: deadline.timeout(),
+        waitUntil: request.waitUntil ?? "load",
+      }),
+    );
     status = response?.status() ?? null;
     validateUrl(page.url(), allowPrivate);
     for (const action of request.actions ?? []) {

@@ -15,6 +15,7 @@ import {
   tokenize,
   type Schema,
 } from "../src";
+import { redactUrlPII } from "../src/content/projections";
 
 test("source floors, HTTP density boundaries and independent projection provenance", () => {
   for (const [stage, min] of [
@@ -207,6 +208,18 @@ test("redaction covers textual fields and metadata, reports only counts and pres
   });
   expect(output.diagnostics).toEqual({ total: 4, email: 2, phone: 2 });
   expect(redactPII(output.value).diagnostics.total).toBe(0);
+  const safeUrl = redactUrlPII(
+    "https://person:password@example.org/path?token=secret&contact=team@example.org",
+  );
+  expect(safeUrl).not.toContain("person");
+  expect(safeUrl).not.toContain("password");
+  expect(safeUrl).not.toContain("secret");
+  expect(safeUrl).not.toContain("team@example.org");
+  const encodedEmail = redactUrlPII(
+    "http://example.org/pii?email=bob@example.com&token=secret123",
+  );
+  for (const value of ["bob@example.com", "bob%40example.com", "secret123"])
+    expect(encodedEmail).not.toContain(value);
   expect(input.metadata.author).toBe("author@example.net");
   expect(redactPII("team\\_desk@example.org").value).toBe("[REDACTED_EMAIL]");
 });
@@ -296,6 +309,18 @@ test("HTTP and browser reads share quality, redaction, schema projections and ch
       expect(JSON.stringify(content)).not.toContain("editor@example.org");
     }
     await lease.close();
+    const privateUrl = `${url}?contact=visitor@example.org&access_token=private-token`;
+    const redacted = await runtime.scrape({
+      url: privateUrl,
+      redactPII: true,
+    });
+    expect(redacted.requestedUrl).not.toContain("visitor@example.org");
+    expect(redacted.requestedUrl).not.toContain("private-token");
+    expect(redacted.finalUrl).not.toContain("visitor@example.org");
+    expect(redacted.finalUrl).not.toContain("private-token");
+    expect(redacted.content.snapshot?.url).not.toContain("visitor@example.org");
+    expect(redacted.content.snapshot?.url).not.toContain("private-token");
+    expect(JSON.stringify(redacted)).not.toContain("editor@example.org");
     expect(
       (await runtime.scrape({ url, contentSelector: "#absent" })).errors[0]
         .code,

@@ -1,10 +1,52 @@
 import { afterAll, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
 import { createRuntime } from "../src";
 import { fixtureServer } from "./fixture-server";
+import { outcome } from "../src/runtime/result";
 
 const site = fixtureServer();
 const local = { allowPrivateNetwork: true };
 afterAll(() => site.close());
+
+test("transport failures expose only curated causes, including wrapped errors", () => {
+  for (const [code, message] of Object.entries({
+    ECONNREFUSED: "Connection refused",
+    ENOTFOUND: "Host not found",
+    ETIMEDOUT: "Connection timed out",
+    ECONNRESET: "Connection reset",
+  })) {
+    const cause = Object.assign(
+      new Error("secret header value and #private-selector"),
+      { code },
+    );
+    for (const error of [cause, { cause }, { cause: { cause } }]) {
+      const result = outcome(
+        "https://example.org/",
+        performance.now(),
+        [],
+        [],
+        undefined,
+        error,
+      );
+      expect(result.errors).toEqual([{ code: "ACQUISITION_FAILED", message }]);
+      expect(JSON.stringify(result)).not.toContain("secret");
+      expect(JSON.stringify(result)).not.toContain("private-selector");
+    }
+  }
+  const cyclic: { cause?: unknown } = {};
+  cyclic.cause = cyclic;
+  const result = outcome(
+    "https://example.org/",
+    performance.now(),
+    [],
+    [],
+    undefined,
+    cyclic,
+  );
+  expect(result.errors[0].message).toBe(
+    "Unable to acquire the requested source",
+  );
+});
 
 test("static, invalid and oversized requests finish without spawning a browser", async () => {
   const runtime = createRuntime(local);
@@ -34,6 +76,72 @@ test("static, invalid and oversized requests finish without spawning a browser",
     expect(runtime.stats().browserSpawns).toBe(0);
   } finally {
     await runtime.close();
+  }
+});
+
+test("identity and storage scoped static requests use browser acquisition", async () => {
+  const identityRuntime = createRuntime({
+    ...local,
+    identity: "phase4-test-identity",
+  });
+  try {
+    const identityResult = await identityRuntime.scrape({
+      url: site.origin + "/static",
+    });
+    // The test environment has no registered identity, so browser startup is
+    // the observable proof that identity-scoped acquisition selected the engine.
+    expect(identityResult.errors[0].code).toBe("ENGINE_START_FAILED");
+  } finally {
+    await identityRuntime.close();
+  }
+  const storageDir = `/tmp/opencode/obx-storage-test-${crypto.randomUUID()}`;
+  const runtime = createRuntime({
+    ...local,
+    storageDir,
+  });
+  try {
+    const result = await runtime.scrape({ url: site.origin + "/static" });
+    expect(result.acquisitionMode).toBe("browser");
+    expect(runtime.stats().browserSpawns).toBe(1);
+  } finally {
+    await runtime.close();
+    rmSync(storageDir, { recursive: true, force: true });
+  }
+});
+
+test("compiler output truncation produces partial results and bypasses cache", async () => {
+  let hits = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      hits++;
+      return new Response(
+        `<html><body><main>${"useful article content ".repeat(190000)}</main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({ ...local, statePath: ":memory:" });
+  const request = {
+    url: server.url.href,
+    onlyMainContent: false,
+    maxAgeMs: 60_000,
+  };
+  try {
+    const first = await runtime.scrape(request);
+    const second = await runtime.scrape(request);
+    for (const result of [first, second])
+      expect(result).toMatchObject({
+        state: "partial",
+        source: { truncated: true },
+        warnings: ["OUTPUT_TRUNCATED"],
+      });
+    expect(first.quality?.reason).toBe("OUTPUT_TRUNCATED");
+    expect(hits).toBe(2);
+  } finally {
+    await runtime.close();
+    server.stop(true);
   }
 });
 
@@ -91,6 +199,91 @@ test("global deadline covers HTTP, escalation and browser wait without replenish
     expect(result.timingMs).toBeLessThan(450);
   } finally {
     await runtime.close();
+  }
+});
+
+test("browser navigation cancellation closes the page promptly", async () => {
+  const runtime = createRuntime(local);
+  const controller = new AbortController();
+  const start = performance.now();
+  const pending = runtime.scrape(
+    { url: site.origin + "/slow", js: true, timeoutMs: 5000 },
+    controller.signal,
+  );
+  setTimeout(() => controller.abort(), 50);
+  try {
+    const result = await pending;
+    expect(result.errors[0].code).toBe("DEADLINE_EXCEEDED");
+    expect(performance.now() - start).toBeLessThan(300);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("runtime close aborts and drains in-flight execution before closing state", async () => {
+  const runtime = createRuntime(local);
+  const pending = runtime.scrape({
+    url: site.origin + "/slow",
+    js: true,
+    timeoutMs: 5000,
+  });
+  await Bun.sleep(30);
+  await runtime.close();
+  const result = await pending;
+  expect(result.errors[0].code).toBe("DEADLINE_EXCEEDED");
+});
+
+test("admission bounds per-host HTTP and browser work and expires queued waiters", async () => {
+  let active = 0;
+  let peak = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch() {
+      peak = Math.max(peak, ++active);
+      await Bun.sleep(100);
+      active--;
+      return new Response(
+        "<!doctype html><html><body><main>Enough content for a complete fixture page.</main><script>document.title='ready'</script></body></html>",
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const url = server.url.origin + "/page";
+  let runtime = createRuntime({
+    ...local,
+    maxHttpConcurrency: 8,
+    maxBrowserConcurrency: 2,
+    maxHostConcurrency: 1,
+  });
+  try {
+    const one = runtime.scrape({ url });
+    const queuedController = new AbortController();
+    const queued = runtime.scrape(
+      { url, timeoutMs: 50 },
+      queuedController.signal,
+    );
+    const [first, second] = await Promise.all([one, queued]);
+    expect(first.state).toBe("ok");
+    expect(second.errors[0].code).toBe("DEADLINE_EXCEEDED");
+    expect(peak).toBe(1);
+
+    await runtime.close();
+    runtime = createRuntime({
+      ...local,
+      maxHttpConcurrency: 8,
+      maxBrowserConcurrency: 2,
+      maxHostConcurrency: 4,
+    });
+    peak = 0;
+    const pages = await Promise.all(
+      Array.from({ length: 4 }, () => runtime.scrape({ url, js: true })),
+    );
+    expect(pages.every((result) => result.state === "ok")).toBe(true);
+    expect(peak).toBeLessThanOrEqual(2);
+  } finally {
+    await runtime.close();
+    server.stop(true);
   }
 });
 

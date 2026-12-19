@@ -76,3 +76,32 @@ export function redactPII<T>(value: T) {
   diagnostics.total = diagnostics.email + diagnostics.phone;
   return { value: result, diagnostics };
 }
+
+const secretParameter =
+  /^(?:access[_-]?token|api[_-]?key|auth(?:orization)?|client[_-]?secret|password|refresh[_-]?token|secret|session(?:id)?|token|key|signature|x-amz-signature)$/i;
+
+export function redactUrlPII(value: string) {
+  const parsed = URL.parse(value);
+  if (!parsed) return redactPII(value).value;
+  if (parsed.username || parsed.password) {
+    parsed.username = "[REDACTED]";
+    parsed.password = "[REDACTED]";
+  }
+  const decode = (component: string) => {
+    try {
+      return decodeURIComponent(component);
+    } catch {
+      return component;
+    }
+  };
+  parsed.pathname = redactPII(decode(parsed.pathname)).value;
+  parsed.hash = redactPII(decode(parsed.hash)).value;
+  for (const [key, current] of parsed.searchParams)
+    parsed.searchParams.set(
+      key,
+      secretParameter.test(key)
+        ? "[REDACTED]"
+        : redactPII(current).value,
+    );
+  return redactPII(parsed.href).value;
+}

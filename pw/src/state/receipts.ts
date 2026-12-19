@@ -47,17 +47,26 @@ export interface JobStatus {
   committed: number;
   acknowledged: number;
   failed: number;
+  counts: {
+    total: number;
+    pending: number;
+    ok: number;
+    partial: number;
+    failed: number;
+  };
 }
 
 export class Receipts<T> {
   readonly owner = crypto.randomUUID();
   readonly db;
+  private readonly state: StateDatabase;
   constructor(
     state: StateDatabase,
     readonly runId: string,
     kind: "batch" | "crawl",
     config: string,
   ) {
+    this.state = state;
     const db = (this.db = state.db);
     db.transaction(() => {
       const now = Date.now();
@@ -132,23 +141,28 @@ export class Receipts<T> {
       .immediate();
   }
 
-  commit(work: Work, item: T, failed: boolean, discover: () => void) {
+  commit(
+    work: Work,
+    item: T,
+    outcome: "ok" | "partial" | "failed",
+    discover: () => void,
+  ) {
     const bytes = new Uint8Array(serialize(item));
     this.db
       .transaction(() => {
         this.assertOwner();
         const updated = this.db
           .query(
-            "UPDATE requests SET result=?,state='materialized' WHERE record_id=? AND state='leased'",
+            "UPDATE requests SET result=?,outcome=?,state='materialized' WHERE record_id=? AND state='leased'",
           )
-          .run(bytes, work.record_id);
+          .run(bytes, outcome, work.record_id);
         if (!updated.changes) throw new Error("Missing lease");
         discover();
         this.db
           .query(
-            "UPDATE requests SET state=? WHERE record_id=? AND state='materialized'",
+            "UPDATE requests SET state='committed' WHERE record_id=? AND state='materialized'",
           )
-          .run(failed ? "failed" : "committed", work.record_id);
+          .run(work.record_id);
         this.db
           .query("UPDATE runs SET updated_at=? WHERE run_id=?")
           .run(Date.now(), this.runId);
@@ -178,15 +192,44 @@ export class Receipts<T> {
 
   status(): JobStatus {
     const row = this.db
-      .query<JobStatus, [string]>(
+      .query<
+        Omit<JobStatus, "counts"> & {
+          total: number;
+          ready: number;
+          ok: number;
+          partial: number;
+          outcomeFailed: number;
+        },
+        [string]
+      >(
         `SELECT run_id AS runId,status,
-       count(*) FILTER(WHERE state='pending') pending,count(*) FILTER(WHERE state='leased') leased,
-       count(*) FILTER(WHERE state='committed') committed,count(*) FILTER(WHERE state='acknowledged') acknowledged,
-       count(*) FILTER(WHERE state='failed') failed
-       FROM runs LEFT JOIN requests USING(run_id) WHERE run_id=? GROUP BY run_id`,
+       count(r.seq) total,
+       count(r.seq) FILTER(WHERE r.state='pending') pending,count(r.seq) FILTER(WHERE r.state='leased') leased,
+       count(r.seq) FILTER(WHERE r.state='committed') committed,count(r.seq) FILTER(WHERE r.state='acknowledged') acknowledged,
+       count(r.seq) FILTER(WHERE r.state IN ('pending','leased')) ready,
+       count(r.seq) FILTER(WHERE r.outcome='ok') ok,
+       count(r.seq) FILTER(WHERE r.outcome='partial') partial,
+       count(r.seq) FILTER(WHERE r.outcome='failed') outcomeFailed
+       FROM runs LEFT JOIN requests AS r USING(run_id) WHERE runs.run_id=? GROUP BY runs.run_id`,
       )
       .get(this.runId);
-    return row!;
+    if (!row) throw new ObxError("INVALID_RUN", "Unknown run ID");
+    return {
+      runId: row.runId,
+      status: row.status,
+      pending: row.pending,
+      leased: row.leased,
+      committed: row.committed,
+      acknowledged: row.acknowledged,
+      failed: row.outcomeFailed,
+      counts: {
+        total: row.total,
+        pending: row.ready,
+        ok: row.ok,
+        partial: row.partial,
+        failed: row.outcomeFailed,
+      },
+    };
   }
 
   end(status: JobStatus["status"]) {
@@ -203,7 +246,13 @@ export class Receipts<T> {
               "UPDATE requests SET state='pending' WHERE run_id=? AND state='leased'",
             )
             .run(this.runId);
-      })
+    })
       .immediate();
+    this.stateMaybePrune();
+  }
+
+  private stateMaybePrune() {
+    // Keep routine maintenance outside the run-ending SQLite transaction.
+    this.state.maybePrune();
   }
 }

@@ -2,7 +2,12 @@ import { digest } from "../state/database";
 import { Receipts } from "../state/receipts";
 import type { ScrapeRequest } from "../runtime/request";
 import type { ScrapeResult } from "../runtime/result";
-import { job, type JobOptions, type JobRuntime } from "./frontier";
+import {
+  job,
+  validateJobOptions,
+  type JobOptions,
+  type JobRuntime,
+} from "./frontier";
 import { normalizeUrl } from "../discovery/links";
 
 export interface BatchItemResult {
@@ -16,6 +21,7 @@ export function batch(
   inputs: readonly (ScrapeRequest | string)[],
   options: JobOptions = {},
 ) {
+  validateJobOptions(options);
   const requests = inputs.map((input) => ({
     onlyMainContent: false,
     probeMarkdownSiblings: false,

@@ -2,7 +2,7 @@ import { parseHTML } from "linkedom";
 import { rankByBM25 } from "../content/bm25";
 import type { BatchItemResult } from "../jobs/batch";
 import type { JobHandle } from "../jobs/frontier";
-import { ObxError, positive } from "../runtime/deadline";
+import { Deadline, ObxError, positive } from "../runtime/deadline";
 import { normalizeUrl } from "./links";
 
 const providers = ["exa", "firecrawl", "tinyfish"] as const;
@@ -23,6 +23,8 @@ export interface SearchRequest {
   news?: boolean;
   fetch?: "never" | "auto" | "always";
   minSnippet?: number;
+  timeoutMs?: number;
+  maxBytes?: number;
   /** Called before contacting each provider. Rejection stops the whole search. */
   authorize?: (endpoint: string) => Promise<void>;
 }
@@ -84,24 +86,66 @@ export function parseMcpResponse(body: string): RpcResponse | undefined {
 }
 
 // A Streamable HTTP server can keep the connection alive after our response.
-async function readRpc(res: Response) {
+async function readBoundedText(res: Response, maxBytes: number) {
+  const declared = Number(res.headers.get("content-length"));
+  if (declared > maxBytes) {
+    await res.body?.cancel();
+    throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readRpc(res: Response, maxBytes: number) {
   if (
     !res.headers.get("content-type")?.includes("text/event-stream") ||
     !res.body
   )
-    return parseMcpResponse(await res.text());
+    return parseMcpResponse(await readBoundedText(res, maxBytes));
   const decoder = new TextDecoder();
   let pending = "";
-  for await (const chunk of res.body) {
-    pending += decoder.decode(chunk, { stream: true });
-    const events = pending.split(/\r?\n\r?\n|\r\r/);
-    pending = events.pop()!;
-    for (const event of events) {
-      const message = parseMcpResponse(event);
-      if (message) return message;
+  let total = 0;
+  const reader = res.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return parseMcpResponse(pending + decoder.decode());
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+      }
+      pending += decoder.decode(value, { stream: true });
+      const events = pending.split(/\r?\n\r?\n|\r\r/);
+      pending = events.pop()!;
+      for (const event of events) {
+        const message = parseMcpResponse(event);
+        if (message) {
+          void reader.cancel().catch(() => {});
+          return message;
+        }
+      }
     }
+  } finally {
+    reader.releaseLock();
   }
-  return parseMcpResponse(pending + decoder.decode());
 }
 
 const clean = (value: unknown) =>
@@ -210,6 +254,7 @@ async function mcp(
   key: string | undefined,
   request: SearchRequest,
   signal: AbortSignal,
+  maxBytes: number,
 ) {
   const isV2 = provider === "firecrawl";
   const headers = new Headers({
@@ -286,7 +331,7 @@ async function mcp(
         ? { "Mcp-Method": "tools/call", "Mcp-Name": tool[provider] }
         : undefined,
     );
-    const message = await readRpc(res);
+    const message = await readRpc(res, maxBytes);
     const result = message?.result;
     const texts =
       result?.content?.flatMap((item) =>
@@ -319,6 +364,7 @@ async function localSearch(
   engine: "ddg" | "searxng",
   r: SearchRequest,
   signal: AbortSignal,
+  maxBytes: number,
 ) {
   const url = new URL(endpoint);
   const ddg = engine === "ddg";
@@ -335,8 +381,9 @@ async function localSearch(
     await res.body?.cancel();
     return [];
   }
-  if (!ddg) return entries(await res.json());
-  const { document } = parseHTML(await res.text());
+  const text = await readBoundedText(res, maxBytes);
+  if (!ddg) return entries(JSON.parse(text));
+  const { document } = parseHTML(text);
   const links = Array.from(
     document.querySelectorAll("a.result__a, a.result-link"),
   );
@@ -373,6 +420,8 @@ export async function searchWeb(
     freshness,
   } = request;
   const limit = positive(request.top ?? 10, "top");
+  const deadline = new Deadline(request.timeoutMs, signal);
+  const maxBytes = positive(request.maxBytes ?? 4 * 1024 * 1024, "maxBytes");
   if (
     !query?.trim() ||
     (engine !== undefined &&
@@ -407,21 +456,25 @@ export async function searchWeb(
   for (const { provider, level, key } of chain) {
     const endpoint = endpoints[provider];
     if (!endpoint || (engine && engine !== provider)) continue;
-    signal.throwIfAborted();
+    deadline.assertNotExpired();
     await request.authorize?.(endpoint);
-    const timeout = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+    const timeout = deadline.signal();
     const unique = new Map<string, SearchHit>();
     try {
       const rows =
         provider === "ddg" || provider === "searxng"
-          ? await localSearch(endpoint, provider, request, timeout)
-          : await mcp(endpoint, provider, key, request, timeout);
+          ? await localSearch(endpoint, provider, request, timeout, maxBytes)
+          : await mcp(endpoint, provider, key, request, timeout, maxBytes);
       for (const row of rows) {
         const url = normalizeUrl(row.url);
         if (url && !unique.has(url)) unique.set(url, { ...row, url });
       }
       if (!unique.size) warnings.push(`${level}: NO_RESULTS`);
     } catch (error) {
+      if (deadline.remainingMs() === 0)
+        throw new ObxError("DEADLINE_EXCEEDED", "Search deadline exceeded");
+      if (error instanceof ObxError && error.code === "BODY_TOO_LARGE")
+        throw error;
       signal.throwIfAborted();
       warnings.push(
         `${level}: ${error instanceof ObxError ? error.code : "SEARCH_FAILED"}`,

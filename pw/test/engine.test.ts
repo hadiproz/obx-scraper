@@ -94,6 +94,35 @@ test("concurrent and sequential pages share one CDP connection, idle cleanup wai
   }
 });
 
+test("owned browser crashes invalidate stats and concurrent acquires share one replacement", async () => {
+  const pool = createConnection(local);
+  try {
+    const first = await pool.acquire(new Deadline());
+    const firstPid = pool.stats().pid!;
+    await first.release();
+    process.kill(firstPid, "SIGKILL");
+    const limit = new Deadline(3000);
+    while (pool.stats().pid !== null) {
+      limit.assertNotExpired();
+      await Bun.sleep(10);
+    }
+    const replacements = await Promise.all(
+      Array.from({ length: 4 }, () => pool.acquire(new Deadline(10_000))),
+    );
+    await Promise.all(
+      replacements.map(async ({ page }) => {
+        await page.goto(site.origin + "/spa");
+        expect(await page.locator("main").textContent()).toBe("Rendered /spa");
+      }),
+    );
+    expect(pool.stats()).toMatchObject({ browserSpawns: 2, cdpConnections: 2 });
+    expect(pool.stats().pid).not.toBe(firstPid);
+    await Promise.all(replacements.map(({ release }) => release()));
+  } finally {
+    await pool.close();
+  }
+});
+
 test("borrowed browser and page survive runtime close and keep caller routes", async () => {
   const server = await startObscura(local);
   const browser = await chromium.connectOverCDP(server.endpoint);

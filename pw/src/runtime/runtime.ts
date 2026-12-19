@@ -15,13 +15,38 @@ import { searchWeb, type SearchRequest } from "../discovery/search";
 import { crawl, resumeCrawl, type CrawlRequest } from "../jobs/crawl";
 import type { JobOptions, JobRuntime } from "../jobs/frontier";
 import { mapDomain, sitemapUrls, type MapRequest } from "../discovery/sitemaps";
+import { RuntimeAdmission } from "./admission";
 
 export function createRuntime(config: RuntimeConfig = {}) {
+  const maxHttpConcurrency =
+    config.maxHttpConcurrency === undefined
+      ? 16
+      : positive(config.maxHttpConcurrency, "maxHttpConcurrency");
+  const maxBrowserConcurrency =
+    config.maxBrowserConcurrency === undefined
+      ? 4
+      : positive(config.maxBrowserConcurrency, "maxBrowserConcurrency");
+  const maxHostConcurrency =
+    config.maxHostConcurrency === undefined
+      ? 4
+      : positive(config.maxHostConcurrency, "maxHostConcurrency");
+  const admission = new RuntimeAdmission(
+    maxHttpConcurrency,
+    maxBrowserConcurrency,
+    maxHostConcurrency,
+  );
   const connection = createConnection(config);
   const leases = new Set<PageLease>();
   const shutdown = new AbortController();
   const state = new StateDatabase(config.statePath);
+  const active = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
+
+  function combine(signal?: AbortSignal) {
+    return signal
+      ? AbortSignal.any([shutdown.signal, signal])
+      : shutdown.signal;
+  }
 
   function prepare(input: ScrapeRequest, signal?: AbortSignal) {
     if (shutdown.signal.aborted)
@@ -49,35 +74,52 @@ export function createRuntime(config: RuntimeConfig = {}) {
     return { request, deadline };
   }
 
+  function hostKey(url: string) {
+    return validateUrl(url, config.allowPrivateNetwork).hostname
+      .toLowerCase()
+      .replace(/\.$/, "");
+  }
+
   async function open(
     request: ScrapeRequest,
     deadline: Deadline,
     actions: ActionReceipt[],
     recordId?: string,
   ) {
-    const lease = await openBrowserPage(
-      connection,
-      config,
-      request,
-      deadline,
-      actions,
-      state,
-      recordId,
+    const release = await admission.acquireBrowser(
+      hostKey(request.url),
+      deadline.signal(),
     );
+    let lease: PageLease;
+    try {
+      lease = await openBrowserPage(
+        connection,
+        config,
+        request,
+        deadline,
+        actions,
+        state,
+        recordId,
+      );
+    } catch (error) {
+      release();
+      throw error;
+    }
     if (closing) {
       await lease.close();
+      release();
       throw new ObxError("RUNTIME_CLOSED", "Runtime is closed");
     }
     const close = lease.close;
     lease.close = () => {
       leases.delete(lease);
-      return close();
+      return close().finally(release);
     };
     leases.add(lease);
     return lease;
   }
 
-  async function execute(
+  async function executeWork(
     input: ScrapeRequest,
     signal?: AbortSignal,
     recordId?: string,
@@ -107,6 +149,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
         request.page ||
         config.page ||
         config.proxy ||
+        config.identity ||
+        config.storageDir ||
         config.obeyRobots;
       if (!browserOnly) {
         const needsHtml = !!(
@@ -123,17 +167,27 @@ export function createRuntime(config: RuntimeConfig = {}) {
             ? false
             : (request.probeMarkdownSiblings ?? config.probeMarkdownSiblings),
         };
-        let result = await acquireHttp(request.url, options, deadline);
-        if (
-          !("escalate" in result) &&
-          (result.mode === "md-suffix" || result.mode === "llms-txt") &&
-          evaluateQuality({ ...result, stage: "markdown-probe" }).state !== "ok"
-        ) {
-          result = await acquireHttp(
-            request.url,
-            { ...options, probeMarkdownSiblings: false },
-            deadline,
-          );
+        const release = await admission.acquireHttp(
+          hostKey(request.url),
+          deadline.signal(),
+        );
+        let result;
+        try {
+          result = await acquireHttp(request.url, options, deadline);
+          if (
+            !("escalate" in result) &&
+            (result.mode === "md-suffix" || result.mode === "llms-txt") &&
+            evaluateQuality({ ...result, stage: "markdown-probe" }).state !==
+              "ok"
+          ) {
+            result = await acquireHttp(
+              request.url,
+              { ...options, probeMarkdownSiblings: false },
+              deadline,
+            );
+          }
+        } finally {
+          release();
         }
         deadline.assertNotExpired();
         if (!("escalate" in result)) {
@@ -145,6 +199,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
               actions,
               warnings,
               await deadline.run(() => project(source, request)),
+              undefined,
+              !!request.redactPII,
             ),
           );
         }
@@ -153,7 +209,15 @@ export function createRuntime(config: RuntimeConfig = {}) {
       const lease = await open(request, deadline, actions, recordId);
       try {
         return finish(
-          outcome(request.url, start, actions, warnings, await lease.read()),
+          outcome(
+            request.url,
+            start,
+            actions,
+            warnings,
+            await lease.read(),
+            undefined,
+            !!request.redactPII,
+          ),
         );
       } finally {
         await lease.close();
@@ -172,8 +236,20 @@ export function createRuntime(config: RuntimeConfig = {}) {
         warnings,
         undefined,
         failure,
+        !!input.redactPII,
       );
     }
+  }
+
+  function execute(
+    input: ScrapeRequest,
+    signal?: AbortSignal,
+    recordId?: string,
+  ) {
+    const task = executeWork(input, combine(signal), recordId);
+    active.add(task);
+    void task.finally(() => active.delete(task));
+    return task;
   }
 
   async function openPage(input: ScrapeRequest) {
@@ -185,26 +261,44 @@ export function createRuntime(config: RuntimeConfig = {}) {
     shutdown.abort();
     await Promise.all([...leases].map((lease) => lease.close()));
     await connection.close();
+    const drain = Promise.allSettled([...active]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      drain,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 2000);
+      }),
+    ]);
+    clearTimeout(timer);
     state.close();
   }
   const runtime: JobRuntime = {
     state,
     signal: shutdown.signal,
     execute,
-    scrape: (input) => execute(input),
+    scrape: (input, signal) => execute(input, signal),
     sitemapUrls: (request, signal) =>
       sitemapUrls(
         { ...request, timeoutMs: request.timeoutMs ?? config.timeoutMs },
         config.allowPrivateNetwork,
-        signal ?? shutdown.signal,
+        combine(signal),
       ),
   };
   const api = {
     scrape: runtime.scrape,
-    search: (request: SearchRequest) =>
-      searchWeb(api, request, shutdown.signal),
+    search: (request: SearchRequest, signal?: AbortSignal) =>
+      searchWeb(
+        api,
+        {
+          ...request,
+          timeoutMs: request.timeoutMs ?? config.timeoutMs,
+          maxBytes: request.maxBytes ?? config.maxBytes,
+        },
+        combine(signal),
+      ),
     sitemapUrls: runtime.sitemapUrls,
-    map: (request: MapRequest) => mapDomain(runtime, request),
+    map: (request: MapRequest, signal?: AbortSignal) =>
+      mapDomain(runtime, request, combine(signal)),
     batch: (
       requests: readonly (ScrapeRequest | string)[],
       options?: JobOptions,

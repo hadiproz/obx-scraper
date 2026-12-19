@@ -20,6 +20,7 @@ export interface QualityInput {
   status?: number | null;
   blocked?: boolean;
   truncated?: boolean;
+  truncationReason?: string;
 }
 
 export function isThinShell(
@@ -55,7 +56,8 @@ export function evaluateQuality(input: QualityInput) {
   }
   if (input.blocked || (input.status ?? 0) >= 400)
     return result("failed", input.blocked ? "BOT_BLOCKED" : "HTTP_ERROR");
-  if (input.truncated) return result("partial", "SOURCE_TRUNCATED");
+  if (input.truncated)
+    return result("partial", input.truncationReason ?? "SOURCE_TRUNCATED");
   if (stage === "schema") {
     if (!input.schema?.matches || input.schema.missing.length)
       return result("partial", "SCHEMA_MISS");

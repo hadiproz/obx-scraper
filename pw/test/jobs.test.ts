@@ -70,6 +70,102 @@ test("batch runs HTTP concurrently, spools out of order and preserves duplicate 
   }
 });
 
+test("batch status keeps durable outcomes after receipts are acknowledged", async () => {
+  const site = fixtureServer();
+  const runtime = createRuntime(local);
+  try {
+    const job = runtime.batch([
+      site.origin + "/large",
+      site.origin + "/partial",
+      "http://127.0.0.1:1/unreachable",
+    ]);
+    const items = [];
+    for await (const item of job) items.push(item);
+    expect(items.map(({ result }) => result.state).toSorted()).toEqual([
+      "failed",
+      "ok",
+      "partial",
+    ]);
+    for (const item of items) job.ack(item.recordId);
+    expect(job.status()).toMatchObject({
+      acknowledged: 3,
+      failed: 1,
+      counts: { total: 3, pending: 0, ok: 1, partial: 1, failed: 1 },
+    });
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});
+
+test("run timeout cancels a slow browser navigation promptly", async () => {
+  const site = fixtureServer();
+  const runtime = createRuntime(local);
+  const started = performance.now();
+  try {
+    const job = runtime.batch(
+      [{ url: site.origin + "/slow", js: true }],
+      { runTimeoutMs: 100 },
+    );
+    for await (const _item of job) {
+      // Cancellation is expected before navigation returns.
+    }
+    expect(job.status().status).toBe("cancelled");
+    expect(performance.now() - started).toBeLessThan(400);
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});
+
+test("invalid resume options leave batch and crawl owners intact", async () => {
+  const site = fixtureServer();
+  const runtime = createRuntime(local);
+  try {
+    const batch = runtime.batch([site.origin + "/static"]);
+    expect(() => runtime.batch([site.origin + "/static"], {
+      runId: batch.runId,
+      concurrency: 0,
+    })).toThrow("concurrency must be a positive integer");
+    const batchItems = [];
+    for await (const item of batch) batchItems.push(item);
+    expect(batch.status().status).toBe("completed");
+
+    const crawl = runtime.crawl({ url: site.origin + "/static", sitemaps: false });
+    expect(() => runtime.crawl({
+      url: site.origin + "/static",
+      runId: crawl.runId,
+      concurrency: 0,
+      sitemaps: false,
+    })).toThrow("concurrency must be a positive integer");
+    const crawlItems = [];
+    for await (const item of crawl) crawlItems.push(item);
+    expect(crawlItems).toHaveLength(1);
+    expect(crawl.status().status).toBe("completed");
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});
+
+test("runtime admission bounds HTTP and per-host work across jobs", async () => {
+  const site = pages();
+  const runtime = createRuntime({ ...local, maxHttpConcurrency: 2 });
+  try {
+    const one = runtime.batch(Array.from({ length: 8 }, (_, i) => site.url + i));
+    const two = runtime.batch(Array.from({ length: 8 }, (_, i) => site.url + (i + 8)));
+    await Promise.all([
+      (async () => { for await (const item of one) one.ack(item.recordId); })(),
+      (async () => { for await (const item of two) two.ack(item.recordId); })(),
+    ]);
+    expect(site.peak()).toBeLessThanOrEqual(2);
+    expect(site.peak()).toBeGreaterThan(1);
+  } finally {
+    await runtime.close();
+    site.close();
+  }
+});
+
 test("only thin shells escalate and share one connection", async () => {
   const site = fixtureServer();
   const runtime = createRuntime(local);

@@ -12,6 +12,9 @@ export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
   timeoutMs?: number;
   probeMarkdownSiblings?: boolean;
   blockTrackers?: boolean;
+  maxHttpConcurrency?: number;
+  maxBrowserConcurrency?: number;
+  maxHostConcurrency?: number;
 }
 
 export interface ScrapeRequest

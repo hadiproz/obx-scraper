@@ -71,6 +71,15 @@ test("nesting is bounded and Unicode survives chunk boundaries and output limits
   expect(result).not.toContain("�");
 });
 
+test("compiler reports when its Markdown output limit clips content", async () => {
+  const complete = await compileHtml("<p>Useful content.</p>", {
+    mode: "full",
+    maxMarkdownBytes: 8,
+  });
+  expect(complete.truncated).toBe(true);
+  expect(new TextEncoder().encode(complete.markdown).length).toBeLessThanOrEqual(8);
+});
+
 const article = `<!doctype html><html lang="id"><head><title>Marine report</title><link rel="canonical" href="/report">
 <meta property="og:site_name" content="Ocean News"><meta name="description" content="Weekly review"><meta name="author" content="Ayu Putri">
 <meta property="article:published_time" content="2026-01-01"><script type="application/ld+json">{"@type":"Article","headline":"Marine report"}</script></head>

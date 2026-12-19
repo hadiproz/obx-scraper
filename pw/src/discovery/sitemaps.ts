@@ -20,7 +20,7 @@ export interface MapRequest extends LinkOptions {
   timeoutMs?: number;
 }
 export interface MapRuntime {
-  scrape(input: ScrapeRequest): Promise<ScrapeResult>;
+  scrape(input: ScrapeRequest, signal?: AbortSignal): Promise<ScrapeResult>;
   sitemapUrls(input: MapRequest, signal?: AbortSignal): Promise<string[]>;
 }
 
@@ -127,7 +127,11 @@ export async function sitemapUrls(
   return [...found];
 }
 
-export async function mapDomain(runtime: MapRuntime, request: MapRequest) {
+export async function mapDomain(
+  runtime: MapRuntime,
+  request: MapRequest,
+  signal?: AbortSignal,
+) {
   const limit = positive(request.maxUrls ?? 5000, "maxUrls");
   const [page, urls] = await Promise.all([
     runtime.scrape({
@@ -135,8 +139,8 @@ export async function mapDomain(runtime: MapRuntime, request: MapRequest) {
       timeoutMs: request.timeoutMs,
       onlyMainContent: false,
       probeMarkdownSiblings: false,
-    }),
-    runtime.sitemapUrls(request),
+    }, signal),
+    runtime.sitemapUrls(request, signal),
   ]);
   if (page.state === "failed" && !urls.length) {
     const issue = page.errors[0];

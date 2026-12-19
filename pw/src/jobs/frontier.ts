@@ -11,6 +11,13 @@ export interface JobOptions {
   concurrency?: number;
   runTimeoutMs?: number;
 }
+
+export function validateJobOptions(options: JobOptions) {
+  if (options.concurrency !== undefined)
+    positive(options.concurrency, "concurrency");
+  if (options.runTimeoutMs !== undefined)
+    positive(options.runTimeoutMs, "runTimeoutMs");
+}
 export interface JobHandle<T> extends AsyncIterable<T> {
   readonly runId: string;
   ack(recordId: string): void;
@@ -90,6 +97,7 @@ export function job<T extends { result: ScrapeResult }>(
   store: Receipts<T>,
   pool: Pool<T>,
 ): JobHandle<T> {
+  validateJobOptions(pool);
   const concurrency = positive(pool.concurrency ?? 16, "concurrency");
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, runtime.signal]);
@@ -98,7 +106,7 @@ export function job<T extends { result: ScrapeResult }>(
   const timer =
     pool.runTimeoutMs === undefined
       ? undefined
-      : setTimeout(cancel, positive(pool.runTimeoutMs, "runTimeoutMs"));
+      : setTimeout(cancel, pool.runTimeoutMs!);
   function end(status: JobStatus["status"]) {
     if (done) return;
     done = true;
@@ -127,7 +135,7 @@ export function job<T extends { result: ScrapeResult }>(
           store.commit(
             work,
             item,
-            item.result.state === "failed",
+            item.result.state,
             discover ?? (() => {}),
           );
           if (!pool.ordered) ready.push(work.seq);

@@ -16,7 +16,7 @@ export const browser = {
   "no-stealth": bool,
   "fingerprint-seed": str,
 };
-const common = {
+export const common = {
   json: bool,
   "allow-private-network": bool,
   timeout: str,
@@ -24,6 +24,30 @@ const common = {
   quiet: bool,
   verbose: bool,
 };
+export const fetchOptions = {
+  js: bool,
+  full: bool,
+  format: str,
+  "only-main": bool,
+  query: str,
+  "redact-pii": bool,
+};
+export const jobOptions = {
+  "run-id": str,
+  "run-timeout": str,
+  ndjson: bool,
+};
+export function optionHelp(
+  usage: string,
+  options: NonNullable<ParseArgsConfig["options"]>,
+) {
+  return `${usage}\n\nOptions:\n${Object.entries({ ...common, ...options })
+    .map(
+      ([name, option]) =>
+        `  ${"short" in option && option.short ? `-${option.short}, ` : ""}--${name}${option.type === "string" ? " <value>" : ""}`,
+    )
+    .join("\n")}\n  -h, --help`;
+}
 export function parse<const T extends NonNullable<ParseArgsConfig["options"]>>(
   args: string[],
   options: T,
@@ -39,9 +63,29 @@ export function parse<const T extends NonNullable<ParseArgsConfig["options"]>>(
       if (value === "") usage(`Empty --${key}`);
       if (key === "max-chars") number(value as string, key, 0);
     }
+    if (
+      "full" in parsed.values &&
+      parsed.values.full &&
+      "only-main" in parsed.values &&
+      parsed.values["only-main"]
+    )
+      usage("Conflicting --full and --only-main flags");
     return parsed;
-  } catch {
-    return usage("Invalid arguments. See command --help");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "USAGE")
+      throw error;
+    const detail = error instanceof Error ? error.message : "Invalid arguments";
+    const unknown = /Unknown option ['"]([^'"]+)['"]/.exec(detail);
+    if (unknown)
+      return usage(`Unknown option '${unknown[1]}'. See command --help`);
+    const missing =
+      /Option ['"]([^'"]+)['"] (?:requires an argument|argument is ambiguous)/.exec(
+        detail,
+      );
+    if (missing) return usage(`Option '${missing[1]}' requires an argument`);
+    return usage(
+      `${detail.split("\n")[0].replace(/[.\s]+$/, "")}. See command --help`,
+    );
   }
 }
 export function single(positionals: string[]) {
@@ -74,8 +118,11 @@ export function patterns(values?: string[]) {
   }
 }
 type Flags = {
-  [K in keyof (typeof common & typeof browser)]?: (typeof common &
-    typeof browser)[K]["type"] extends "boolean"
+  [
+    K in keyof (typeof common & typeof browser & typeof display)
+  ]?: (typeof common &
+    typeof browser &
+    typeof display)[K]["type"] extends "boolean"
     ? boolean
     : string;
 };
@@ -96,12 +143,32 @@ export async function withRuntime(
     fingerprintSeed: flags["fingerprint-seed"],
   };
   const runtime = createRuntime(config);
+  let handedOff = false;
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= runtime.close());
   try {
-    const output = await fn(runtime);
+    const result = await fn(runtime);
+    const output = {
+      ...result,
+      quiet: flags.quiet,
+      out: result.binary ? undefined : flags.out,
+    };
     if (flags.verbose && !flags.quiet)
       await Bun.write(Bun.stderr, JSON.stringify(runtime.stats()) + "\n");
-    return { ...output, quiet: flags.quiet };
+    if (!output.onDelivered) return output;
+    handedOff = true;
+    return {
+      ...output,
+      onDelivered: async () => {
+        try {
+          await output.onDelivered!();
+        } finally {
+          await close();
+        }
+      },
+      onDeliveryFailure: close,
+    };
   } finally {
-    await runtime.close();
+    if (!handedOff) await close();
   }
 }

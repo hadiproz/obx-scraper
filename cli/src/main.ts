@@ -20,7 +20,7 @@ Usage: obx <command> [options]
   get <url>           Extract a page, schema or highlights
   search <keywords>   Search the web, optionally read hits locally
   map <domain>        Discover links and sitemaps
-  batch <file|->      Read URLs in input order
+  batch <url...|file|-> Read URLs in input order
   crawl <url|runId>   Crawl or resume a saved run
   shot <url>          Capture PNG or PDF
   engine install|status|update
@@ -31,6 +31,8 @@ Use obx <command> --help for options and --json for structured output.`);
 else {
   const { emit, failure } = await import("./lib/out");
   const json = args.includes("--json");
+  const ndjson = ["batch", "crawl"].includes(name) && args.includes("--ndjson");
+  let output: import("./lib/out").Output | undefined;
   try {
     if (!Object.hasOwn(commands, name))
       throw Object.assign(new Error("Unknown command. Run obx --help"), {
@@ -39,8 +41,12 @@ else {
     const command = await commands[name as keyof typeof commands]();
     if (args.includes("--help") || args.includes("-h"))
       console.log(command.help);
-    else await emit(name, json, await command.run(args));
+    else {
+      output = await command.run(args);
+      await emit(name, json, output, ndjson);
+    }
   } catch (error) {
-    await emit(name, json, failure(error));
+    await output?.onDeliveryFailure?.();
+    await emit(name, json, failure(error), ndjson);
   }
 }

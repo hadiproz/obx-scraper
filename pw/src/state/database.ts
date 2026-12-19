@@ -22,6 +22,7 @@ const migrations = [
     depth INTEGER NOT NULL, anchor TEXT NOT NULL, idx INTEGER,
     state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN
       ('pending','leased','materialized','committed','acknowledged','failed')),
+    outcome TEXT CHECK(outcome IN ('ok','partial','failed')),
     result BLOB, UNIQUE(run_id,dedup)
   ) STRICT;
   CREATE INDEX frontier ON requests(run_id,state,depth,seq);
@@ -42,6 +43,7 @@ export interface PruneStats {
 const DAY_MS = 86_400_000;
 const BATCH_TTL_MS = DAY_MS;
 const RUN_TTL_MS = 7 * DAY_MS;
+const ABANDONED_RUN_TTL_MS = DAY_MS;
 const CACHE_TTL_MS = 7 * DAY_MS;
 const TICKET_TTL_MS = 7 * DAY_MS;
 const HINT_TTL_MS = 30 * DAY_MS;
@@ -59,6 +61,9 @@ function pruneDb(db: Database, now = Date.now()): PruneStats {
       const r2 = db
         .query("DELETE FROM runs WHERE status!='running' AND updated_at<=?")
         .run(now - RUN_TTL_MS).changes;
+      const rAbandoned = db
+        .query("DELETE FROM runs WHERE status='running' AND updated_at<=?")
+        .run(now - ABANDONED_RUN_TTL_MS).changes;
       const r3 = db
         .query(
           "DELETE FROM runs WHERE run_id IN (SELECT run_id FROM runs WHERE status!='running' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
@@ -73,12 +78,24 @@ function pruneDb(db: Database, now = Date.now()): PruneStats {
         )
         .run(MAX_CACHE_ENTRIES).changes;
       const tickets = db
-        .query("DELETE FROM action_tickets WHERE started_at<=?")
+        .query(`DELETE FROM action_tickets
+          WHERE started_at<=? AND NOT EXISTS (
+            SELECT 1 FROM requests
+            JOIN runs USING(run_id)
+            WHERE runs.status='running'
+              AND (action_tickets.ticket_id=requests.record_id
+                OR action_tickets.ticket_id GLOB requests.record_id || '/*')
+          )`)
         .run(now - TICKET_TTL_MS).changes;
       const hints = db
         .query("DELETE FROM hints WHERE verified<=?")
         .run(now - HINT_TTL_MS).changes;
-      return { runs: r1 + r2 + r3, cache: c1 + c2, tickets, hints };
+      return {
+        runs: r1 + r2 + rAbandoned + r3,
+        cache: c1 + c2,
+        tickets,
+        hints,
+      };
     })
     .immediate();
   if (stats.runs + stats.cache + stats.tickets + stats.hints > 0)
@@ -113,6 +130,13 @@ function open(path: string) {
         throw new Error("Newer obx database schema");
       for (let i = version; i < migrations.length; i++)
         db.run(`${migrations[i]} PRAGMA user_version=${i + 1};`);
+      const columns = db
+        .query<{ name: string }, []>("PRAGMA table_info(requests)")
+        .all();
+      if (!columns.some(({ name }) => name === "outcome"))
+        db.run(
+          "ALTER TABLE requests ADD COLUMN outcome TEXT CHECK(outcome IN ('ok','partial','failed'))",
+        );
     }).immediate();
     pruneDb(db);
     return db;
@@ -125,6 +149,7 @@ function open(path: string) {
 export class StateDatabase {
   private handle?: Database;
   private closed = false;
+  private lastPrunedAt = 0;
   constructor(
     readonly path = join(
       Bun.env.XDG_STATE_HOME || join(Bun.env.HOME!, ".local/state"),
@@ -133,15 +158,24 @@ export class StateDatabase {
   ) {}
   get db() {
     if (this.closed) throw new Error("State database is closed");
-    return (this.handle ??= open(this.path));
+    if (!this.handle) {
+      this.handle = open(this.path);
+      this.lastPrunedAt = Date.now();
+    }
+    return this.handle;
   }
   prune(now = Date.now(), compact = false): PruneStats {
     const stats = pruneDb(this.db, now);
+    this.lastPrunedAt = now;
     if (compact) {
       this.db.run("PRAGMA wal_checkpoint(TRUNCATE);");
       this.db.run("VACUUM;");
     }
     return stats;
+  }
+  maybePrune(now = Date.now(), intervalMs = 5 * 60_000) {
+    if (now - this.lastPrunedAt < intervalMs) return;
+    this.prune(now);
   }
   close() {
     this.closed = true;

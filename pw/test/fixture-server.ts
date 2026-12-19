@@ -18,6 +18,8 @@ export function fixtureServer() {
           return html(
             "<p>Complete &amp; public café.</p><script>/* hidden */</script>",
           );
+        case "/partial":
+          return html("<p>x</p>");
         case "/redirect":
           return redirect(searchParams.get("to") ?? "/static");
         case "/loop":

@@ -149,11 +149,15 @@ test("bot gates and thin shells use visible text and strict boundaries", async (
   for (const sample of [
     "cf-turnstile",
     "px-captcha",
-    "DataDome",
-    "Akamai Bot Manager",
     "Complete this captcha",
   ])
     expect(isBotBlock(sample)).toBe(true);
+  expect(
+    isBotBlock("This article explains DataDome and Cloudflare products."),
+  ).toBe(false);
+  expect(
+    isBotBlock("<title>Access denied</title><p>Cloudflare security check</p>"),
+  ).toBe(true);
   expect(await get("/bot")).toMatchObject({ reason: "bot-block" });
   expect(await get("/spa")).toMatchObject({ reason: "thin-shell" });
   expect(isThinShell(3000, 199)).toBe(true);

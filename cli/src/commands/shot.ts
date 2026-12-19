@@ -37,7 +37,7 @@ export async function run(args: string[]) {
         waitMs,
       });
       await Bun.write(path, bytes);
-      return { data: { path, bytes: bytes.length }, text: path };
+      return { data: { path, bytes: bytes.length }, text: path, binary: true };
     } finally {
       await lease.close();
     }

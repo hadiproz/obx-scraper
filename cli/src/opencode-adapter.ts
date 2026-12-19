@@ -6,7 +6,11 @@ const string = { type: "string" };
 const strings = { type: "array", items: string };
 const boolean = { type: "boolean" };
 const positive = { type: "integer", minimum: 1 };
-const format = { type: "string", enum: ["markdown", "text", "html"] };
+const nonNegative = { type: "integer", minimum: 0 };
+const format = {
+  type: "string",
+  enum: ["markdown", "text", "html", "rawHtml", "json"],
+};
 const timeout = {
   type: "number",
   minimum: 1,
@@ -16,27 +20,79 @@ const timeout = {
 const pageFields = {
   format,
   timeout,
-  query: string,
+  query: { ...string, description: "Optional BM25 highlight query" },
   onlyMainContent: boolean,
-  schema: { type: "object" },
+  js: boolean,
+  redactPii: boolean,
+  includeTables: boolean,
+  includeMicrodata: boolean,
+  contentSelector: string,
+  schema: { type: "object", description: "CSS extraction schema map" },
+};
+const issue = {
+  type: "object",
+  properties: { code: string, message: string },
+  required: ["code", "message"],
 };
 const pageOutput = {
   type: "object",
   properties: {
+    state: string,
     url: string,
     ok: boolean,
+    requestedUrl: string,
+    finalUrl: { type: ["string", "null"] },
+    status: { type: ["integer", "null"] },
     title: string,
     content: {},
     metadata: { type: "object" },
     highlights: { type: "object" },
     json: {},
+    errors: { type: "array", items: issue },
+    warnings: { type: "array", items: string },
+    timingMs: nonNegative,
+    tables: { type: "array" },
+    microdata: { type: "object" },
+    diff: { type: "object" },
+    redaction: { type: "object" },
   },
   required: ["url", "ok"],
 };
-const options = {
-  namespace: "obx",
-  codemode: { pinned: true, idempotent: true },
+const jobStatus = {
+  type: "object",
+  properties: {
+    runId: string,
+    status: {
+      type: "string",
+      enum: ["running", "cancelled", "completed", "failed"],
+    },
+    counts: {
+      type: "object",
+      properties: {
+        total: nonNegative,
+        pending: nonNegative,
+        ok: nonNegative,
+        partial: nonNegative,
+        failed: nonNegative,
+      },
+      required: ["total", "pending", "ok", "partial", "failed"],
+    },
+  },
+  required: ["runId", "status", "counts"],
 };
+const batchItemOutput = {
+  type: "object",
+  properties: {
+    index: nonNegative,
+    recordId: string,
+    ...pageOutput.properties,
+  },
+  required: ["index", "recordId", "url", "ok"],
+};
+const toolOptions = (codemode: { pinned?: boolean; idempotent?: boolean }) => ({
+  namespace: "obx",
+  codemode,
+});
 interface Call<S extends string, A extends string> {
   sessionID: S;
   agent?: A;
@@ -56,11 +112,16 @@ interface Permission<S extends string, A extends string> {
   }): Promise<void>;
 }
 interface PageInput {
-  format?: "markdown" | "text" | "html";
+  format?: "markdown" | "text" | "html" | "rawHtml" | "json";
   timeout?: number;
   query?: string;
   schema?: Schema;
   onlyMainContent?: boolean;
+  js?: boolean;
+  redactPii?: boolean;
+  includeTables?: boolean;
+  includeMicrodata?: boolean;
+  contentSelector?: string;
 }
 function readOptions(input: PageInput) {
   const seconds = input.timeout ?? 30;
@@ -72,8 +133,67 @@ function readOptions(input: PageInput) {
     query: input.query,
     schema: input.schema,
     onlyMainContent: input.onlyMainContent ?? true,
+    js: input.js,
+    redactPII: input.redactPii,
+    includeTables: input.includeTables,
+    includeMicrodata: input.includeMicrodata,
+    contentSelector: input.contentSelector,
     maxBytes: limit,
   };
+}
+
+type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+function toJsonSafe(
+  value: unknown,
+  ancestors = new WeakSet<object>(),
+): JsonValue | undefined {
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  )
+    return undefined;
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  )
+    return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return value.toString();
+  if (value instanceof Date)
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  if (value instanceof ArrayBuffer)
+    return [...new Uint8Array(value)];
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView)
+      return [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)];
+    return Array.from(value as unknown as Iterable<unknown>, (item) =>
+      toJsonSafe(item, ancestors) ?? null,
+    );
+  }
+  if (typeof value !== "object") return String(value);
+  if (ancestors.has(value)) return "[Circular]";
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value))
+      return value.map((item) => toJsonSafe(item, ancestors) ?? null);
+    const output: { [key: string]: JsonValue } = {};
+    for (const [key, item] of Object.entries(value)) {
+      const safe = toJsonSafe(item, ancestors);
+      if (safe !== undefined) output[key] = safe;
+    }
+    return output;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 export function createObxCodeModeTools(config: RuntimeConfig = {}) {
@@ -87,7 +207,7 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
   }
   async function close() {
     closed = true;
-    await (await shared)?.close();
+    await (await shared?.catch(() => undefined))?.close();
   }
   function tools<S extends string, A extends string>(
     permission: Permission<S, A>,
@@ -120,18 +240,23 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
     function tool<T>(
       name: string,
       description: string,
+      codemode: { pinned?: boolean; idempotent?: boolean },
       properties: Record<string, unknown>,
       required: string,
       output: Record<string, unknown>,
       execute: (
         input: T,
         context: Context,
-      ) => Promise<{ output: unknown; content: string }>,
+      ) => Promise<{
+        output: unknown;
+        content: string;
+        onDelivered?: () => void;
+      }>,
     ) {
       return {
         name,
         description,
-        options,
+        options: toolOptions(codemode),
         input: {
           type: "object",
           properties,
@@ -141,14 +266,16 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
         output,
         async execute(input: unknown, context: Context) {
           const result = await execute(input as T, context);
-          context.signal?.throwIfAborted();
+          const output = toJsonSafe(result.output) ?? null;
+          const delivered = { ...result, output };
           const encoder = new TextEncoder();
           if (
-            encoder.encode(result.content).length > limit ||
-            encoder.encode(JSON.stringify(result.output)).length > limit
+            encoder.encode(delivered.content).length > limit ||
+            encoder.encode(JSON.stringify(output)).length > limit
           )
             throw new Error("[RESPONSE_TOO_LARGE] Response exceeds 5 MiB");
-          return result;
+          delivered.onDelivered?.();
+          return delivered;
         },
       };
     }
@@ -156,17 +283,31 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
       tool<PageInput & { url: string }>(
         "get",
         "Read a URL locally with automatic browser fallback.",
-        { url: string, ...pageFields },
+        { pinned: true, idempotent: true },
+        { url: { ...string, description: "HTTP(S) URL to fetch" }, ...pageFields },
         "url",
         pageOutput,
         async (input, context) => {
           const opts = readOptions(input);
           const url = await allow(context, input.url);
-          const result = await (await runtime()).scrape({ ...opts, url });
-          if (!result.ok)
+          const instance = await runtime();
+          context.signal?.throwIfAborted();
+          const result = await instance.scrape({ ...opts, url }, context.signal);
+          if (!result.ok) {
+            if (context.signal?.aborted)
+              throw new Error("Cancelled by user");
+            const error = result.errors[0];
+            const code = error?.code ?? result.quality?.reason ?? "FAILED";
+            const message =
+              error?.message ?? result.quality?.reason ?? "Read failed";
+            const status =
+              result.status !== null && !message.includes(String(result.status))
+                ? ` HTTP ${result.status}`
+                : "";
             throw new Error(
-              `[${result.errors[0]?.code ?? result.quality?.reason ?? "FAILED"}] Read failed`,
+              `[${code}] ${message}${status} (${result.requestedUrl})`,
             );
+          }
           const output = pageData(result);
           return { output, content: stringify(output.content) };
         },
@@ -174,9 +315,10 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
       tool<SearchRequest>(
         "search",
         "Search free MCP tiers first. Use batch to read selected hits.",
+        { pinned: true, idempotent: false },
         {
-          query: string,
-          top: positive,
+          query: { ...string, description: "Search keywords" },
+          top: { ...positive, maximum: 50, description: "Max results (1–50)" },
           engine: {
             type: "string",
             enum: ["exa", "firecrawl", "tinyfish", "ddg", "searxng"],
@@ -202,13 +344,14 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
                 required: ["url", "title", "snippet"],
               },
             },
+            warnings: { type: "array", items: string },
           },
           required: ["results"],
         },
         async (input, context) => {
-          const output = await (
-            await runtime()
-          ).search({
+          const instance = await runtime();
+          context.signal?.throwIfAborted();
+          const output = await instance.search({
             ...input,
             fetch: "never",
             authorize: async (endpoint) => {
@@ -216,7 +359,7 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
               target.search = "";
               await allow(context, target.href);
             },
-          });
+          }, context.signal);
           return {
             output,
             content: output.results
@@ -228,27 +371,65 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
       tool<{ url: string; limit?: number; query?: string }>(
         "map",
         "Discover same-origin links and sitemap URLs.",
-        { url: string, limit: positive, query: string },
+        { pinned: false, idempotent: true },
+        {
+          url: { ...string, description: "Origin or seed HTTP(S) URL" },
+          limit: { ...positive, maximum: 500, description: "Max URLs (1–500)" },
+          query: { ...string, description: "Optional BM25 filter query" },
+        },
         "url",
         { type: "object", properties: { urls: strings }, required: ["urls"] },
         async (input, context) => {
           const url = await allow(context, input.url);
-          const urls = await (
-            await runtime()
-          ).map({ url, maxUrls: input.limit, query: input.query });
+          const instance = await runtime();
+          context.signal?.throwIfAborted();
+          const urls = await instance.map(
+            { url, maxUrls: input.limit, query: input.query },
+            context.signal,
+          );
           return { output: { urls }, content: urls.join("\n") };
         },
       ),
-      tool<PageInput & { urls: string[]; concurrency?: number }>(
+      tool<
+        PageInput & {
+          urls: string[];
+          concurrency?: number;
+          runId?: string;
+          runTimeoutMs?: number;
+        }
+      >(
         "batch",
         "Read URLs locally in input order.",
+        { pinned: false, idempotent: false },
         {
-          urls: { ...strings, minItems: 1 },
-          concurrency: positive,
+          urls: {
+            ...strings,
+            minItems: 1,
+            description: "List of HTTP(S) URLs to fetch in order",
+          },
+          concurrency: {
+            ...positive,
+            maximum: 32,
+            description: "Parallel workers (1–32)",
+          },
+          runId: string,
+          runTimeoutMs: {
+            ...positive,
+            maximum: 600_000,
+            description: "Overall batch timeout in ms (max 600000)",
+          },
           ...pageFields,
         },
         "urls",
-        { type: "array", items: pageOutput },
+        {
+          type: "object",
+          properties: {
+            runId: string,
+            status: jobStatus,
+            items: { type: "array", items: batchItemOutput },
+          },
+          required: ["runId", "status", "items"],
+        },
         async (input, context) => {
           const opts = readOptions(input);
           const requests = [];
@@ -256,22 +437,34 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
             requests.push({ ...opts, url: await allow(context, value) });
           const job = (await runtime()).batch(requests, {
             concurrency: input.concurrency,
+            runId: input.runId,
+            runTimeoutMs: input.runTimeoutMs,
           });
+          if (context.signal?.aborted) job.cancel();
           const output = [];
+          const recordIds: string[] = [];
           context.signal?.addEventListener("abort", job.cancel, { once: true });
           try {
             for await (const item of job) {
-              output.push(pageData(item.result));
-              job.ack(item.recordId);
+              output.push({
+                index: item.index,
+                recordId: item.recordId,
+                ...pageData(item.result),
+              });
+              recordIds.push(item.recordId);
             }
           } finally {
             context.signal?.removeEventListener("abort", job.cancel);
           }
+          if (context.signal?.aborted) throw new Error("Cancelled by user");
           return {
-            output,
+            output: { runId: job.runId, status: job.status(), items: output },
             content: output
               .map((page) => `${page.state} ${page.url}`)
               .join("\n"),
+            onDelivered: () => {
+              for (const recordId of recordIds) job.ack(recordId);
+            },
           };
         },
       ),

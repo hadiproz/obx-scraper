@@ -10,7 +10,7 @@ const calls: {
   protocolVersion?: string;
   meta?: Record<string, unknown>;
 }[] = [];
-let respond: (call: (typeof calls)[number]) => Response;
+let respond: (call: (typeof calls)[number]) => Response | Promise<Response>;
 const runtime = createRuntime({
   statePath: ":memory:",
   allowPrivateNetwork: true,
@@ -257,4 +257,48 @@ test("DDG HTML and lite links unwrap redirects", async () => {
   expect(
     (await runtime.search({ query: "local", engine: "ddg" })).results,
   ).toEqual([{ title: "Article", snippet: "Summary", url: base + "/page1" }]);
+});
+
+test("search provider chains share the configured timeout budget", async () => {
+  respond = async (call) => {
+    if (call.level === "exa-keyless") await Bun.sleep(100);
+    return rpc(`Title: Good\nURL: ${base}\nSnippet: result`);
+  };
+  const started = performance.now();
+  await expect(
+    runtime.search({ query: "local", engine: "exa", timeoutMs: 30 }),
+  ).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
+  expect(performance.now() - started).toBeLessThan(250);
+  expect(levels()).toEqual(["exa-keyless"]);
+  calls.length = 0;
+  const configured = createRuntime({ timeoutMs: 30 });
+  try {
+    await expect(
+      configured.search({ query: "local", engine: "exa" }),
+    ).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
+    expect(levels()).toEqual(["exa-keyless"]);
+  } finally {
+    await configured.close();
+  }
+});
+
+test("search response bodies enforce the configured byte cap", async () => {
+  respond = () => new Response("x".repeat(1024));
+  await expect(
+    runtime.search({
+      query: "local",
+      engine: "ddg",
+      maxBytes: 128,
+    }),
+  ).rejects.toMatchObject({ code: "BODY_TOO_LARGE" });
+  expect(levels()).toEqual(["ddg"]);
+  calls.length = 0;
+  respond = () =>
+    new Response(`data: {"id":1,"result":{}}\n\n${"x".repeat(1024)}`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  await expect(
+    runtime.search({ query: "local", engine: "exa", maxBytes: 128 }),
+  ).rejects.toMatchObject({ code: "BODY_TOO_LARGE" });
+  expect(levels()).toEqual(["exa-keyless"]);
 });

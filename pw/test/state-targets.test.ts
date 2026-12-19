@@ -187,6 +187,7 @@ test("StateDatabase auto-prunes expired runs, cache, and tickets while keeping a
     const now = Date.now();
     const oldBatch = now - 2 * 86_400_000;
     const oldCrawl = now - 10 * 86_400_000;
+    const pruneAt = now + 8 * 86_400_000;
     const db = state.db;
     db.query(
       "INSERT INTO runs VALUES ('b-old','batch','{}','completed',?,?,'o',1)",
@@ -199,29 +200,61 @@ test("StateDatabase auto-prunes expired runs, cache, and tickets while keeping a
     ).run(oldCrawl, oldCrawl);
     db.query(
       "INSERT INTO runs VALUES ('c-live','crawl','{}','running',?,?,'o',1)",
-    ).run(oldCrawl, oldCrawl);
+    ).run(pruneAt - 3_600_000, pruneAt - 3_600_000);
+    db.query(
+      "INSERT INTO requests(run_id,record_id,dedup,url,depth,anchor,state) VALUES ('c-live','live-rec','live','https://a.test/',0,'','leased')",
+    ).run();
+    db.query(
+      "INSERT INTO action_tickets VALUES ('live-rec/0','click',?,'started')",
+    ).run(pruneAt - 8 * 86_400_000);
+    db.query(
+      "INSERT INTO runs VALUES ('c-abandoned','crawl','{}','running',?,?,'o',1)",
+    ).run(pruneAt - 2 * 86_400_000, pruneAt - 2 * 86_400_000);
     db.query("INSERT INTO cache VALUES ('k-old',?,?)").run(
       oldCrawl,
       new Uint8Array([1]),
     );
     db.query("INSERT INTO cache VALUES ('k-fresh',?,?)").run(
-      now,
+      pruneAt,
       new Uint8Array([2]),
     );
     db.query(
       "INSERT INTO action_tickets VALUES ('t-old','click',?,'confirmed')",
     ).run(oldCrawl);
-    const pruned = state.prune(now);
-    expect(pruned.runs).toBe(2);
+    const pruned = state.prune(pruneAt);
+    expect(pruned.runs).toBe(3);
     expect(pruned.cache).toBe(1);
     expect(pruned.tickets).toBe(1);
     expect(db.query("SELECT run_id FROM runs").all()).toEqual([
       { run_id: "c-live" },
     ]);
-    expect(db.query("SELECT * FROM requests").all()).toEqual([]);
+    expect(db.query("SELECT record_id FROM requests").all()).toEqual([
+      { record_id: "live-rec" },
+    ]);
+    expect(db.query("SELECT ticket_id FROM action_tickets").all()).toEqual([
+      { ticket_id: "live-rec/0" },
+    ]);
     expect(db.query("SELECT key FROM cache").all()).toEqual([
       { key: "k-fresh" },
     ]);
+  } finally {
+    state.close();
+  }
+});
+
+test("StateDatabase throttles periodic maintenance on a long-lived handle", () => {
+  const state = new StateDatabase(":memory:");
+  try {
+    const now = Date.now();
+    const db = state.db;
+    state.prune(now);
+    db.query(
+      "INSERT INTO runs VALUES ('periodic-old','crawl','{}','completed',?,?,'o',1)",
+    ).run(now - 10 * 86_400_000, now - 10 * 86_400_000);
+    state.maybePrune(now + 999, 1000);
+    expect(db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get()).toBeTruthy();
+    state.maybePrune(now + 1000, 1000);
+    expect(db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get()).toBeFalsy();
   } finally {
     state.close();
   }

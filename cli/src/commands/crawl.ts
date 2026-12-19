@@ -1,8 +1,10 @@
 import {
   bool,
   display,
+  jobOptions,
   many,
   number,
+  optionHelp,
   parse,
   patterns,
   str,
@@ -10,23 +12,21 @@ import {
 } from "../lib/args";
 import { collect } from "../lib/job";
 import { usage } from "../lib/out";
-export const help = `obx crawl <url|runId> [--max-pages n] [--max-depth n] [--concurrency n] [--query q]
-  --include regex --exclude regex --entire-domain --only-main --run-id id --state-path path
-  --out-dir dir --json --timeout ms --run-timeout ms --allow-private-network`;
+const options = {
+  ...display,
+  ...jobOptions,
+  "max-pages": str,
+  "max-depth": str,
+  concurrency: str,
+  query: str,
+  include: many,
+  exclude: many,
+  "entire-domain": bool,
+  "only-main": bool,
+};
+export const help = optionHelp("obx crawl <url|runId>", options);
 export async function run(args: string[]) {
-  const { positionals, values: f } = parse(args, {
-    ...display,
-    "max-pages": str,
-    "max-depth": str,
-    concurrency: str,
-    query: str,
-    include: many,
-    exclude: many,
-    "entire-domain": bool,
-    "only-main": bool,
-    "run-id": str,
-    "run-timeout": str,
-  });
+  const { positionals, values: f } = parse(args, options);
   const [target = f["run-id"]] = positionals;
   if (!target || positionals.length > 1) usage(help);
   const job = {

@@ -1,48 +1,120 @@
-import type { BatchItemResult, CrawlItemResult, JobHandle } from "@obx/core";
+import type {
+  BatchItemResult,
+  CrawlItemResult,
+  JobHandle,
+  ScrapeResult,
+} from "@obx/core";
 import { join } from "node:path";
 import { jobExit } from "./exit";
+import { eventSink, failure, type Output } from "./out";
 import { pageData, present, stringify, type Presentation } from "./present";
 
 export async function collect(
   job: JobHandle<BatchItemResult | CrawlItemResult>,
   flags: Presentation,
-) {
+): Promise<Output> {
   const items = [];
-  for await (const item of job) {
-    const page = {
-      ...pageData(item.result),
-      recordId: item.recordId,
-      ...("index" in item ? { index: item.index } : { depth: item.depth }),
-    };
-    if (flags["out-dir"])
-      await Bun.write(
-        join(flags["out-dir"], `${item.recordId}.json`),
-        stringify(page),
-        { createPath: true },
-      );
-    items.push(page);
-    if ("index" in item) job.ack(item.recordId);
-  }
-  const status = job.status();
-  const exit = jobExit(
-    items.map((item) => item.state),
-    status.status === "completed",
-  );
-  return {
-    data: { runId: job.runId, status, items },
-    text: await present(
-      items
-        .map((item) => `${item.url}\n${stringify(item.content ?? item.errors)}`)
-        .join("\n\n"),
-      flags,
-    ),
-    exit,
-    error: exit
+  const states: ScrapeResult["state"][] = [];
+  const recordIds: string[] = [];
+  const sink = flags.ndjson ? await eventSink(flags.out) : undefined;
+  try {
+    for await (const item of job) {
+      const page = {
+        ...pageData(item.result),
+        recordId: item.recordId,
+        ...("index" in item ? { index: item.index } : { depth: item.depth }),
+      };
+      const file = flags["out-dir"]
+        ? join(flags["out-dir"], `${item.recordId}.json`)
+        : undefined;
+      if (file) await Bun.write(file, stringify(page), { createPath: true });
+      const projected = file
+        ? {
+            ...("index" in item
+              ? { index: item.index }
+              : { depth: item.depth }),
+            url: page.url,
+            state: page.state,
+            recordId: item.recordId,
+            file,
+            title: page.title || undefined,
+            errors: page.errors.length ? page.errors : undefined,
+          }
+        : page;
+      states.push(page.state);
+      if (sink) {
+        await sink.write({ type: "item", runId: job.runId, ...projected });
+        // A receipt is delivered only after both its file and event reach the sink.
+        if ("index" in item) job.ack(item.recordId);
+      } else {
+        items.push(projected);
+        if ("index" in item) recordIds.push(item.recordId);
+      }
+    }
+    const status = job.status();
+    const exit = jobExit(states, status.status === "completed");
+    const error = exit
       ? {
           code:
             status.status === "cancelled" ? "RUN_TIMEOUT" : "JOB_INCOMPLETE",
           message: `Run ${job.runId} did not fully succeed`,
         }
-      : undefined,
-  };
+      : undefined;
+    if (sink) {
+      await sink.write({
+        type: "summary",
+        ok: exit === 0,
+        runId: job.runId,
+        status,
+        exit,
+        error,
+      });
+      return { data: null, exit, streamed: true };
+    }
+    const data = {
+      runId: job.runId,
+      status,
+      ...(flags["out-dir"] ? { outDir: flags["out-dir"] } : {}),
+      items,
+    };
+    return {
+      data,
+      out: flags.out,
+      text: await present(
+        flags["out-dir"]
+          ? stringify(data)
+          : items
+              .map(
+                (item) =>
+                  `${item.url}\n${stringify("content" in item ? item.content : item.errors)}`,
+              )
+              .join("\n\n"),
+        flags["out-dir"] ? { ...flags, "max-chars": "0" } : flags,
+      ),
+      exit,
+      error,
+      ...(recordIds.length
+        ? {
+            onDelivered: () => {
+              for (const id of recordIds) job.ack(id);
+            },
+          }
+        : {}),
+    };
+  } catch (error) {
+    job.cancel();
+    if (!sink) throw error;
+    const output = failure(error);
+    await sink.write({
+      type: "summary",
+      ok: false,
+      runId: job.runId,
+      status: job.status(),
+      exit: output.exit,
+      error: output.error,
+    });
+    return { ...output, streamed: true };
+  } finally {
+    await sink?.close();
+  }
 }

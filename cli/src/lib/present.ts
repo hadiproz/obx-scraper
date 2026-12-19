@@ -4,8 +4,21 @@ import type { ScrapeResult } from "@obx/core";
 
 export const stringify = (value: unknown) =>
   typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "");
-export function pageData(result: ScrapeResult, inspect = true) {
-  const { content, ...info } = result;
+export type PageData = Omit<ScrapeResult, "content" | "quality"> & {
+  quality?: ScrapeResult["quality"];
+  url: string;
+  title?: ScrapeResult["content"]["title"];
+  metadata?: ScrapeResult["content"]["metadata"];
+  content?: ScrapeResult["content"]["payload"];
+  json?: ScrapeResult["content"]["json"];
+  highlights?: ScrapeResult["content"]["highlights"];
+  tables?: ScrapeResult["content"]["tables"];
+  microdata?: ScrapeResult["content"]["microdata"];
+  diff?: ScrapeResult["content"]["diff"];
+  redaction?: ScrapeResult["content"]["redaction"];
+};
+export function pageData(result: ScrapeResult, inspect = true): PageData {
+  const { content, quality, ...info } = result;
   const {
     title,
     metadata,
@@ -17,20 +30,26 @@ export function pageData(result: ScrapeResult, inspect = true) {
     redaction,
     payload,
   } = content;
+  const optional = <T>(key: string, value: T | undefined) =>
+    value === undefined ? {} : { [key]: value };
   return {
     ...info,
     url: result.finalUrl ?? result.requestedUrl,
-    title,
-    metadata,
+    ...optional("quality", quality),
+    ...optional("title", title),
+    ...optional("metadata", metadata),
     ...(result.ok || inspect
       ? {
-          content: payload instanceof Uint8Array ? undefined : payload,
-          json,
-          highlights,
-          tables,
-          microdata,
-          diff,
-          redaction,
+          ...optional(
+            "content",
+            payload instanceof Uint8Array ? undefined : payload,
+          ),
+          ...optional("json", json),
+          ...optional("highlights", highlights),
+          ...optional("tables", tables),
+          ...optional("microdata", microdata),
+          ...optional("diff", diff),
+          ...optional("redaction", redaction),
         }
       : {}),
   };
@@ -40,13 +59,11 @@ export interface Presentation {
   out?: string;
   "out-dir"?: string;
   "max-chars"?: string;
+  ndjson?: boolean;
 }
 export async function present(text: string, flags: Presentation) {
-  if (flags.out) {
-    await Bun.write(flags.out, text);
-    return "";
-  }
   if (flags.json) return "";
+  if (flags.out) return text;
   const max = Number(flags["max-chars"] ?? 10000);
   if (!max || text.length <= max) return text;
   const dir =

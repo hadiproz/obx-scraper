@@ -7,7 +7,11 @@ import {
   type CompiledDocument,
 } from "../content/compiler";
 import { createSnapshot, diffSnapshot, type Snapshot } from "../content/diff";
-import { extractHighlights, redactPII } from "../content/projections";
+import {
+  extractHighlights,
+  redactPII,
+  redactUrlPII,
+} from "../content/projections";
 import { evaluateQuality, type QualityInput } from "../content/quality";
 import {
   extractSchema,
@@ -73,6 +77,8 @@ export async function project(
     ...source,
     stage,
     blocked,
+    truncated: source.truncated || !!compiled?.truncated,
+    truncationReason: compiled?.truncated ? "OUTPUT_TRUNCATED" : undefined,
     schema,
     markdown,
     title,
@@ -134,7 +140,11 @@ export async function project(
         ? 0
         : (JSON.stringify(payload)?.length ?? 0);
   if (!media && payload !== undefined) {
-    content.snapshot = createSnapshot(finalUrl, payload, request.schema);
+    content.snapshot = createSnapshot(
+      request.redactPII ? redactUrlPII(finalUrl) : finalUrl,
+      payload,
+      request.schema,
+    );
     if (request.baseline) {
       const baseline = request.redactPII
         ? redactPII(request.baseline).value
@@ -142,5 +152,12 @@ export async function project(
       content.diff = diffSnapshot(baseline, content.snapshot);
     }
   }
-  return { ...source, ...content, payload, quality };
+  return {
+    ...source,
+    ...(request.redactPII ? { finalUrl: redactUrlPII(finalUrl) } : {}),
+    ...(compiled?.truncated ? { truncated: true } : {}),
+    ...content,
+    payload,
+    quality,
+  };
 }

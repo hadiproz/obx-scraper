@@ -30,12 +30,20 @@ class Writer {
   space = false;
   opening = false;
   prefix = "";
-  constructor(public room: number) {}
+  constructor(
+    public room: number,
+    private readonly onTruncate: () => void,
+  ) {}
 
   append(value: string) {
-    if (!value || !this.room) return;
+    if (!value) return;
+    if (!this.room) {
+      this.onTruncate();
+      return;
+    }
     const bytes = encoder.encode(value).length;
     if (bytes > this.room) {
+      this.onTruncate();
       const { read } = encoder.encodeInto(value, new Uint8Array(this.room));
       this.parts.push(value.slice(0, read));
       this.room = 0;
@@ -51,7 +59,11 @@ class Writer {
   }
 
   write(value: string, closing = false) {
-    if (!value || !this.room) return;
+    if (!value) return;
+    if (!this.room) {
+      this.onTruncate();
+      return;
+    }
     if (this.gap || !this.parts.length) {
       if (this.parts.length)
         this.append(this.gap === 2 ? `\n${this.prefix.trimEnd()}\n` : "\n");
@@ -83,7 +95,9 @@ function destination(url: string) {
 }
 
 export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
-  const output = new Writer(positive(maxBytes, "maxBytes"));
+  let truncated = false;
+  const markTruncated = () => (truncated = true);
+  const output = new Writer(positive(maxBytes, "maxBytes"), markTruncated);
   let writer = output;
   let hidden = 0,
     title = "",
@@ -117,7 +131,10 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
       return noop;
     }
     if (tag === "pre" || tag === "code") {
-      const current = (code = { body: new Writer(writer.room), language });
+      const current = (code = {
+        body: new Writer(writer.room, markTruncated),
+        language,
+      });
       return () => {
         code = undefined;
         const text = current.body.parts.join("");
@@ -161,7 +178,7 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
       }
       if (tag === "td" || tag === "th") {
         const row = grid.rows.at(-1);
-        const cell = (writer = new Writer(Math.max(0, grid.room)));
+        const cell = (writer = new Writer(Math.max(0, grid.room), markTruncated));
         return () => {
           writer = output;
           if (!row || grid.room <= 0) return;
@@ -278,7 +295,8 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
   });
   // encodeInto never splits a Unicode scalar between parser writes.
   const chunk = new Uint8Array(65536);
-  for (let offset = 0; offset < html.length && output.room;) {
+  let offset = 0;
+  for (; offset < html.length && output.room;) {
     const part = html.slice(offset, offset + chunk.length);
     let { read } = encoder.encodeInto(part, chunk);
     if (offset + read < html.length && /[\ud800-\udbff]/.test(part[read - 1]))
@@ -286,8 +304,9 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
     parser.write(part.slice(0, read));
     offset += read;
   }
+  if (offset < html.length) markTruncated();
   parser.end();
-  return { markdown: output.result(), title: title.trim() };
+  return { markdown: output.result(), title: title.trim(), truncated };
 }
 
 export function htmlToMarkdown(html: string, maxBytes?: number) {

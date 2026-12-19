@@ -34,6 +34,7 @@ export interface CompiledDocument {
   readonly metadata: Metadata;
   readonly blocks: readonly Block[];
   readonly gear: "html-stream" | "defuddle";
+  readonly truncated: boolean;
   readonly timingMs: number;
 }
 
@@ -78,7 +79,7 @@ export async function compileHtml(
     opts.mode === "full" || opts.onlyMainContent === false
       ? "html-stream"
       : "defuddle";
-  let markdown: string, metadata: Metadata;
+  let markdown: string, metadata: Metadata, truncated = false;
   if (gear === "html-stream") {
     let input = rawHtml;
     if (opts.contentSelector !== undefined) {
@@ -88,6 +89,7 @@ export async function compileHtml(
     const full = streamHtml(input, opts.maxMarkdownBytes);
     markdown = full.markdown;
     metadata = { title: full.title };
+    truncated = full.truncated;
   } else {
     const { mainContent } = await import("./defuddle");
     ({ markdown, metadata } = await mainContent(
@@ -105,6 +107,7 @@ export async function compileHtml(
     metadata,
     rawHtml,
     gear,
+    truncated,
     timingMs: performance.now() - start,
   });
 }
