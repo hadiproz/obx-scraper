@@ -45,7 +45,7 @@ export function fixtureServer() {
             : html("HTML");
         case "/cf":
         case "/cf-always":
-          if (path === "/cf" && request.headers.get("user-agent") === "obx")
+          if (path === "/cf" && request.headers.get("user-agent") === "opencode")
             return html("Honest retry");
           return new Response("blocked", {
             status: 403,

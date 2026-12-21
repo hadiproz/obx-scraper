@@ -12,6 +12,8 @@ import type { AcquiredSource, Escalation } from "./source";
 
 export const MARKDOWN_ACCEPT =
   "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1";
+export const OPENCODE_USER_AGENT =
+  "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai";
 const docs =
   /(?:^|\/)(?:docs?|guides?|guidebook|references?|apis?|changelog|blog|faq|manuals?|learn|tutorials?|sdks?|quickstart|getting-started|handbook|book|courses?|wiki)(?:\/|$)/i;
 const decoder = new TextDecoder();
@@ -123,7 +125,11 @@ async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
         target,
         { allowPrivateNetwork: options.allowPrivateNetwork },
         budget,
-        { Accept: MARKDOWN_ACCEPT },
+        {
+          Accept: MARKDOWN_ACCEPT,
+          "Accept-Language": "en-US,en;q=0.9",
+          "User-Agent": OPENCODE_USER_AGENT,
+        },
         true,
       );
       const contentType =
@@ -200,12 +206,16 @@ export async function acquireHttp(
       : MARKDOWN_ACCEPT;
   while (true) {
     const headers = new Headers(custom);
-    if (retried) headers.set("user-agent", "obx");
+    if (retried) headers.set("user-agent", "opencode");
     const hop = await followRedirects(
       target,
       { ...options, headers },
       deadline,
-      { accept, "user-agent": "obx/1.0" },
+      {
+        accept,
+        "accept-language": "en-US,en;q=0.9",
+        "user-agent": OPENCODE_USER_AGENT,
+      },
     );
     const { response, url } = hop;
     custom = hop.custom;
