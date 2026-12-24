@@ -67,3 +67,28 @@ export {
   type SemanticOptions,
   type Role,
 } from "./engine/semantics";
+export {
+  BrowseSession,
+  type BrowseSessionOptions,
+  type BrowseRef,
+  type BrowseSnapshotOptions,
+  type BrowseSnapshotResult,
+  type BrowseOpenResult,
+  type BrowseReadOptions,
+  type BrowseWaitOptions,
+  type BrowseActionOptions,
+  type BrowseStep,
+} from "./browse/session";
+export {
+  callSession,
+  listSessions,
+  runBrowseDaemon,
+  sessionDir,
+  sessionPaths,
+  stopAllSessions,
+  stopSession,
+  validateSessionName,
+  type DaemonConfig,
+  type DaemonStartOptions,
+  type SessionMeta,
+} from "./browse/daemon";

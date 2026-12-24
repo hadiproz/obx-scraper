@@ -1,0 +1,392 @@
+import {
+  callSession,
+  listSessions,
+  ObxError,
+  stopAllSessions,
+  stopSession,
+  validateSessionName,
+  type BrowseSnapshotResult,
+  type BrowseStep,
+  type DaemonStartOptions,
+  type PageRead,
+} from "@obx/core";
+import {
+  bool,
+  browser,
+  choice,
+  display,
+  format,
+  number,
+  parse,
+  str,
+} from "../lib/args";
+import { usage } from "../lib/out";
+import { present, stringify } from "../lib/present";
+
+const browseFlags = {
+  ...display,
+  ...browser,
+  session: str,
+  "idle-timeout": str,
+  "read-only": bool,
+  all: bool,
+  scope: str,
+  interactive: bool,
+  "no-heal": bool,
+  query: str,
+  full: bool,
+  "redact-pii": bool,
+  format: str,
+  tables: bool,
+  microdata: bool,
+  amount: str,
+  ms: str,
+  selector: str,
+  text: str,
+  "text-gone": str,
+  url: str,
+};
+
+const MUTATING_COMMANDS = new Set(["click", "fill", "press", "select", "eval"]);
+
+export const help = `obx browse <subcommand> [args] [options]
+
+Subcommands:
+  open <url>                          Open URL in warm Obscura session
+  close [--all]                       Close active session (or all sessions)
+  sessions                            List live browse sessions
+  snapshot [--scope CSS] [--interactive] [--timeout ms]
+                                      Zero-DOM-mutation ARIA snapshot with @eN refs
+  read [--query Q] [--full] [--redact-pii] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
+                                      Compile page via Two-Gear Compiler
+  click <target> [--no-heal]          Click @eN ref or CSS selector
+  fill <target> <text> [--no-heal]    Fill @eN ref or CSS selector
+  press <target> <key>                Press key on @eN ref or CSS selector
+  select <target> <value>             Select option on @eN ref or CSS selector
+  hover <target>                      Hover @eN ref or CSS selector
+  scroll [down|up] [--amount N]       Scroll active page (default down 600)
+  wait [--ms N | --selector CSS | --text S | --text-gone S | --url S] [--timeout ms]
+                                      Wait for condition
+  eval <js>                           Evaluate JS and return JSON-safe value
+  act <JSON|@recipe.json|-> [--read-only]
+                                      Execute compound batch of steps in one round-trip
+
+Common options:
+  --session <name>                    Session name (default: "default")
+  --idle-timeout <sec>                Auto-shutdown idle timeout in seconds (default: 300)
+  --read-only                         Block mutating actions (exit 2)
+  --platform <windows|macos|linux|host>
+  --identity <name>                   Saved Obscura identity
+  --storage-dir <dir>                 Persistent browser storage dir
+  --proxy <url>                       Proxy URL
+  --stealth / --no-stealth            Toggle Obscura stealth (default: on)
+  --allow-private-network             Allow loopback/RFC1918 targets
+  --timeout <ms>                      Operation timeout in ms
+  --json                              Emit JSON envelope
+  -o, --out <file>                    Write output to file
+  -h, --help                          Show this help`;
+
+function daemonOptions(
+  f: Record<string, string | boolean | undefined>,
+): DaemonStartOptions {
+  if (f.stealth && f["no-stealth"]) usage("Conflicting stealth flags");
+  return {
+    timeoutMs: number(f.timeout as string | undefined, "timeout"),
+    idleTimeoutSec: number(
+      f["idle-timeout"] as string | undefined,
+      "idle-timeout",
+    ),
+    allowPrivateNetwork: Boolean(f["allow-private-network"]),
+    statePath: f["state-path"] as string | undefined,
+    platform: choice(f.platform as string | undefined, [
+      "windows",
+      "macos",
+      "linux",
+      "host",
+    ]),
+    identity: f.identity as string | undefined,
+    storageDir: f["storage-dir"] as string | undefined,
+    proxy: f.proxy as string | undefined,
+    stealth: f["no-stealth"] ? false : (f.stealth as boolean | undefined),
+    fingerprintSeed: f["fingerprint-seed"] as string | undefined,
+  };
+}
+
+async function readStepsInput(spec: string): Promise<BrowseStep[]> {
+  let raw: string;
+  if (spec === "-") {
+    raw = await Bun.stdin.text();
+  } else if (spec.startsWith("@")) {
+    const filePath = spec.slice(1);
+    if (!filePath) usage("Expected file path after @");
+    raw = await Bun.file(filePath).text();
+  } else {
+    raw = spec;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    usage("Invalid act steps JSON");
+  }
+  if (!Array.isArray(parsed) || !parsed.length)
+    usage("Expected a non-empty JSON array of steps");
+  return parsed as BrowseStep[];
+}
+
+export async function run(args: string[]) {
+  const { positionals, values: f } = parse(args, browseFlags);
+  const [sub, ...rest] = positionals;
+  if (!sub) usage(help);
+
+  const session = validateSessionName(f.session ?? "default");
+  const timeoutMs = number(f.timeout, "timeout");
+
+  if (f["read-only"] && MUTATING_COMMANDS.has(sub)) {
+    throw new ObxError(
+      "READ_ONLY",
+      `Command "${sub}" is blocked in --read-only mode`,
+    );
+  }
+
+  switch (sub) {
+    case "sessions": {
+      if (rest.length) usage("obx browse sessions takes no arguments");
+      const sessions = await listSessions();
+      const text = sessions.length
+        ? sessions
+            .map(
+              (s) =>
+                `${s.name}\tpid=${s.pid}\tidle=${s.idleTimeoutSec}s\t${s.url ?? "(blank)"}`,
+            )
+            .join("\n")
+        : "No active sessions";
+      return { data: { sessions }, text: await present(text, f) };
+    }
+
+    case "close": {
+      if (rest.length) usage("obx browse close takes no positional arguments");
+      if (f.all) {
+        const result = await stopAllSessions();
+        return {
+          data: result,
+          text: result.stopped.length
+            ? `Closed sessions: ${result.stopped.join(", ")}`
+            : "No active sessions",
+        };
+      }
+      const result = await stopSession(session);
+      return {
+        data: result,
+        text: result.stopped
+          ? `Closed session ${session}`
+          : `Session ${session} was not running`,
+      };
+    }
+
+    case "open": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected one URL: obx browse open <url>");
+      const data = (await callSession(
+        session,
+        "open",
+        { url: rest[0], timeoutMs },
+        daemonOptions(f),
+      )) as { url: string; title: string; status: number | null };
+      return {
+        data: { session, ...data },
+        text: `${data.title || data.url} (${data.url})`,
+      };
+    }
+
+    case "snapshot": {
+      if (rest.length)
+        usage("obx browse snapshot takes no positional arguments");
+      const data = (await callSession(session, "snapshot", {
+        scope: f.scope,
+        interactiveOnly: Boolean(f.interactive),
+        timeout: timeoutMs,
+      })) as BrowseSnapshotResult;
+      return {
+        data,
+        text: await present(data.tree, f),
+      };
+    }
+
+    case "read": {
+      if (rest.length) usage("obx browse read takes no positional arguments");
+      const page = (await callSession(session, "read", {
+        query: f.query,
+        full: Boolean(f.full),
+        redactPII: Boolean(f["redact-pii"]),
+        format: format(f.format),
+        tables: Boolean(f.tables),
+        microdata: Boolean(f.microdata),
+        timeoutMs,
+      })) as PageRead;
+      const exit = page.quality.state === "ok" ? 0 : 3;
+      const payload = page.payload ?? page.markdown ?? page.text;
+      const text = await present(
+        stringify(
+          f.tables || f.microdata
+            ? {
+                content: payload,
+                tables: page.tables,
+                microdata: page.microdata,
+              }
+            : payload,
+        ),
+        f,
+      );
+      return {
+        exit,
+        data: {
+          url: page.finalUrl,
+          title: page.title,
+          status: page.status,
+          quality: page.quality,
+          content: payload,
+          metadata: page.metadata,
+          highlights: page.highlights,
+          tables: page.tables,
+          microdata: page.microdata,
+          redaction: page.redaction,
+        },
+        text,
+        error:
+          exit !== 0
+            ? {
+                code: page.quality.reason ?? "QUALITY",
+                message: "Page quality check failed",
+              }
+            : undefined,
+      };
+    }
+
+    case "click": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected target: obx browse click <target>");
+      const data = await callSession(session, "click", {
+        target: rest[0],
+        heal: f["no-heal"] ? false : undefined,
+        timeoutMs,
+      });
+      return { data, text: `Clicked ${rest[0]}` };
+    }
+
+    case "fill": {
+      if (rest.length !== 2 || !rest[0].trim())
+        usage("Expected target and text: obx browse fill <target> <text>");
+      const data = await callSession(session, "fill", {
+        target: rest[0],
+        value: rest[1],
+        heal: f["no-heal"] ? false : undefined,
+        timeoutMs,
+      });
+      return { data, text: `Filled ${rest[0]}` };
+    }
+
+    case "press": {
+      if (rest.length !== 2 || !rest[0].trim() || !rest[1].trim())
+        usage("Expected target and key: obx browse press <target> <key>");
+      const data = await callSession(session, "press", {
+        target: rest[0],
+        key: rest[1],
+        timeoutMs,
+      });
+      return { data, text: `Pressed ${rest[1]} on ${rest[0]}` };
+    }
+
+    case "select": {
+      if (rest.length !== 2 || !rest[0].trim())
+        usage("Expected target and value: obx browse select <target> <value>");
+      const data = await callSession(session, "select", {
+        target: rest[0],
+        value: rest[1],
+        timeoutMs,
+      });
+      return { data, text: `Selected ${rest[1]} on ${rest[0]}` };
+    }
+
+    case "hover": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected target: obx browse hover <target>");
+      const data = await callSession(session, "hover", {
+        target: rest[0],
+        timeoutMs,
+      });
+      return { data, text: `Hovered ${rest[0]}` };
+    }
+
+    case "scroll": {
+      if (rest.length > 1)
+        usage("Expected optional direction: obx browse scroll [down|up]");
+      const direction = choice(rest[0], ["down", "up"]) ?? "down";
+      const amount = number(f.amount, "amount", 0) ?? 600;
+      const data = await callSession(session, "scroll", {
+        direction,
+        amount,
+        timeoutMs,
+      });
+      return { data, text: `Scrolled ${direction} ${amount}px` };
+    }
+
+    case "wait": {
+      if (rest.length) usage("obx browse wait takes flags, not positionals");
+      const ms = number(f.ms, "ms", 0);
+      const data = await callSession(session, "wait", {
+        ms,
+        selector: f.selector,
+        text: f.text,
+        textGone: f["text-gone"],
+        url: f.url,
+        timeout: timeoutMs,
+      });
+      return { data, text: "Wait satisfied" };
+    }
+
+    case "eval": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected JS expression: obx browse eval <js>");
+      const data = (await callSession(session, "eval", {
+        expression: rest[0],
+        timeoutMs,
+      })) as { ok: true; value: unknown };
+      return {
+        data,
+        text: await present(stringify(data.value), f),
+      };
+    }
+
+    case "act": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected steps JSON, @file.json, or -");
+      const steps = await readStepsInput(rest[0]);
+      if (f["read-only"]) {
+        for (let i = 0; i < steps.length; i++) {
+          if (MUTATING_COMMANDS.has(steps[i]?.kind)) {
+            throw new ObxError(
+              "READ_ONLY",
+              `Step ${i} (${steps[i].kind}) is blocked in --read-only mode`,
+            );
+          }
+        }
+      }
+      const startOptions =
+        steps[0]?.kind === "open" ? daemonOptions(f) : undefined;
+      const data = (await callSession(
+        session,
+        "act",
+        { steps, readOnly: Boolean(f["read-only"]), timeoutMs },
+        startOptions,
+      )) as { ok: true; steps: unknown[] };
+      return {
+        data,
+        text: await present(stringify(data), f),
+      };
+    }
+
+    default:
+      usage(`Unknown browse subcommand "${sub}". Run obx browse --help`);
+  }
+}

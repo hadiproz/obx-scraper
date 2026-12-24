@@ -2,6 +2,7 @@ import { version } from "../package.json";
 
 const commands = {
   get: () => import("./commands/get"),
+  browse: () => import("./commands/browse"),
   search: () => import("./commands/search"),
   map: () => import("./commands/map"),
   batch: () => import("./commands/batch"),
@@ -18,6 +19,7 @@ else if (!name || ["--help", "-h", "help"].includes(name))
 
 Usage: obx <command> [options]
   get <url>           Extract a page, schema or highlights
+  browse <cmd>        Interactive warm Obscura browser session
   search <keywords>   Search the web, optionally read hits locally
   map <domain>        Discover links and sitemaps
   batch <url...|file|-> Read URLs in input order
