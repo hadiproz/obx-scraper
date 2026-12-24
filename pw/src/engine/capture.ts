@@ -6,6 +6,7 @@ import { inspectHtml } from "../acquire/html";
 export interface CaptureOptions {
   maxBytes?: number;
   maxNodes?: number;
+  preserveRaw?: boolean;
 }
 
 export async function capture(
@@ -16,25 +17,61 @@ export async function capture(
   const limits = {
     maxBytes: positive(options.maxBytes ?? 4 * 1024 * 1024, "maxBytes"),
     maxNodes: positive(options.maxNodes ?? 50_000, "maxNodes"),
+    preserveRaw: Boolean(options.preserveRaw),
   };
   // Walk iteratively in the renderer. Never serialize a whole subtree across CDP.
   const result = await deadline.run(() =>
-    page.evaluate(({ maxBytes, maxNodes }) => {
-      const encoder = new TextEncoder();
+    page.evaluate(({ maxBytes, maxNodes, preserveRaw }) => {
+      const VOID = new Set([
+        "AREA",
+        "BASE",
+        "BR",
+        "COL",
+        "EMBED",
+        "HR",
+        "IMG",
+        "INPUT",
+        "LINK",
+        "META",
+        "PARAM",
+        "SOURCE",
+        "TRACK",
+        "WBR",
+      ]);
+      const SKIP_SUBTREE = new Set(["SVG", "STYLE", "NOSCRIPT", "TEMPLATE"]);
       const pieces: string[] = [];
       let bytes = 0,
         nodes = 0,
         truncated = false;
+
+      function utf8Length(str: string) {
+        let n = 0;
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          if (c < 0x80) n += 1;
+          else if (c < 0x800) n += 2;
+          else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+            n += 4;
+            i++;
+          } else n += 3;
+        }
+        return n;
+      }
+
       function append(value: string) {
+        if (!value) return;
         const room = maxBytes - bytes;
-        const part = value.slice(0, room + 1);
-        const length = encoder.encode(part).length;
+        if (room <= 0) {
+          truncated = true;
+          return;
+        }
+        const part = value.length > room + 1 ? value.slice(0, room + 1) : value;
+        const length = utf8Length(part);
         if (length <= room) {
           pieces.push(part);
           bytes += length;
           return;
         }
-        // Obscura 0.2.9 encodeInto reports the full input length on overflow.
         // Stop before the first code point that cannot fit in the remaining bytes.
         let read = 0;
         for (const character of part) {
@@ -47,6 +84,27 @@ export async function capture(
         pieces.push(part.slice(0, read));
         truncated = true;
       }
+
+      function serializeOpenTag(el: Element) {
+        const tag = el.tagName.toLowerCase();
+        let out = "<" + tag;
+        const attrs = el.attributes;
+        for (let i = 0; i < attrs.length; i++) {
+          const a = attrs[i];
+          const escaped = a.value
+            .replaceAll("&", "&amp;")
+            .replaceAll('"', "&quot;");
+          out += " " + a.name + '="' + escaped + '"';
+        }
+        return out + ">";
+      }
+
+      function isStructuredJsonScript(el: Element) {
+        if (el.id === "__NEXT_DATA__") return true;
+        const type = el.getAttribute("type");
+        return !!type && /^application\/(?:ld\+)?json\b/i.test(type.trim());
+      }
+
       const stack: { next: Node | null; end: string }[] = [];
       let node: Node | null = document.firstChild;
       while (!truncated && (node || stack.length)) {
@@ -56,34 +114,67 @@ export async function capture(
           node = parent.next;
           continue;
         }
-        if (++nodes > maxNodes) {
-          truncated = true;
-          break;
-        }
         if (node.nodeType === 1) {
           const element = node as Element;
-          const shell = (element.cloneNode(false) as Element).outerHTML;
-          const end = shell.lastIndexOf("</");
-          if (end >= 0 && element.firstChild) {
-            append(shell.slice(0, end));
-            stack.push({ next: node.nextSibling, end: shell.slice(end) });
+          const upper = element.tagName.toUpperCase();
+          if (!preserveRaw) {
+            if (SKIP_SUBTREE.has(upper)) {
+              node = node.nextSibling;
+              continue;
+            }
+            if (upper === "SCRIPT" && !isStructuredJsonScript(element)) {
+              node = node.nextSibling;
+              continue;
+            }
+          }
+          if (++nodes > maxNodes) {
+            truncated = true;
+            break;
+          }
+          const open = serializeOpenTag(element);
+          if (VOID.has(upper)) {
+            append(open);
+          } else if (element.firstChild) {
+            append(open);
+            stack.push({
+              next: node.nextSibling,
+              end: `</${element.tagName.toLowerCase()}>`,
+            });
             node = element.firstChild;
             continue;
+          } else {
+            append(`${open}</${element.tagName.toLowerCase()}>`);
           }
-          append(shell);
         } else if (node.nodeType === 3) {
+          if (++nodes > maxNodes) {
+            truncated = true;
+            break;
+          }
           let value = (node.nodeValue ?? "").slice(0, maxBytes - bytes + 1);
-          if (!/^(SCRIPT|STYLE)$/.test(node.parentNode?.nodeName ?? ""))
+          const parentName = node.parentNode?.nodeName?.toUpperCase() ?? "";
+          if (parentName !== "SCRIPT" && parentName !== "STYLE")
             value = value
               .replaceAll("&", "&amp;")
               .replaceAll("<", "&lt;")
               .replaceAll(">", "&gt;");
           append(value);
-        } else if (node.nodeType === 8)
-          append(
-            `<!--${(node.nodeValue ?? "").slice(0, maxBytes - bytes + 1)}-->`,
-          );
-        else if (node.nodeType === 10) append(`<!DOCTYPE ${node.nodeName}>`);
+        } else if (node.nodeType === 8) {
+          if (preserveRaw) {
+            if (++nodes > maxNodes) {
+              truncated = true;
+              break;
+            }
+            append(
+              `<!--${(node.nodeValue ?? "").slice(0, maxBytes - bytes + 1)}-->`,
+            );
+          }
+        } else if (node.nodeType === 10) {
+          if (++nodes > maxNodes) {
+            truncated = true;
+            break;
+          }
+          append(`<!DOCTYPE ${node.nodeName}>`);
+        }
         node = node.nextSibling;
       }
       return { rawHtml: pieces.join(""), url: location.href, bytes, truncated };

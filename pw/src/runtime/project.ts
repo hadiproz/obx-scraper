@@ -31,6 +31,7 @@ export interface Projection {
   snapshot?: Snapshot;
   diff?: ReturnType<typeof diffSnapshot>;
   redaction?: ReturnType<typeof redactPII>["diagnostics"];
+  compilerWarnings?: readonly string[];
   payload?: unknown;
 }
 export type PageRead = AcquiredSource &
@@ -49,6 +50,7 @@ export async function project(
           url: finalUrl,
           onlyMainContent: request.onlyMainContent,
           contentSelector: request.contentSelector,
+          format,
         });
   const metadata = compiled?.metadata ?? { title: source.title };
   const title = metadata.title || source.title;
@@ -156,6 +158,9 @@ export async function project(
     ...source,
     ...(request.redactPII ? { finalUrl: redactUrlPII(finalUrl) } : {}),
     ...(compiled?.truncated ? { truncated: true } : {}),
+    ...(compiled?.warnings?.length
+      ? { compilerWarnings: compiled.warnings }
+      : {}),
     ...content,
     payload,
     quality,

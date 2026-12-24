@@ -34,6 +34,10 @@ export {
   type CompileOptions,
   type Metadata,
 } from "./content/compiler";
+export {
+  extractEmbeddedArticle,
+  type EmbeddedArticle,
+} from "./content/embedded";
 export { evaluateQuality, type QualityInput } from "./content/quality";
 export { tokenize, scoreBM25, rankByBM25 } from "./content/bm25";
 export { extractHighlights, redactPII } from "./content/projections";

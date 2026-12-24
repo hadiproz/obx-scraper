@@ -37,6 +37,7 @@ const browseFlags = {
   scope: str,
   interactive: bool,
   "no-heal": bool,
+  force: bool,
   query: str,
   full: bool,
   "redact-pii": bool,
@@ -74,7 +75,7 @@ Subcommands:
   shot [-o PATH] [--full-page] [--ref @eN | --selector CSS] [--pdf]
                                       Capture viewport, full-page, element, or PDF screenshot
   state save <path>                   Export session cookies and localStorage to JSON (0600)
-  click <target> [--no-heal]          Click @eN ref or CSS selector (self-healing enabled by default)
+  click <target> [--no-heal] [--force] Click @eN ref or CSS selector (overlay-resilient; self-healing on by default)
   fill <target> <text> [--no-heal]    Fill @eN ref or CSS selector (self-healing enabled by default)
   press <target> <key>                Press key on @eN ref or CSS selector
   select <target> <value>             Select option on @eN ref or CSS selector
@@ -385,6 +386,9 @@ export async function run(args: string[]) {
           redaction: page.redaction,
         },
         text,
+        warnings: page.compilerWarnings
+          ? [...page.compilerWarnings]
+          : undefined,
         error:
           exit !== 0
             ? {
@@ -401,6 +405,7 @@ export async function run(args: string[]) {
       const data = await callSession(session, "click", {
         target: rest[0],
         heal: f["no-heal"] ? false : undefined,
+        force: f.force ? true : undefined,
         timeoutMs,
       });
       return { data, text: `Clicked ${rest[0]}` };

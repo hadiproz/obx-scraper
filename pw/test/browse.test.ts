@@ -145,6 +145,71 @@ function browseFixture() {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (pathname === "/huge-svg") {
+        const svgs = Array.from(
+          { length: 400 },
+          (_, i) =>
+            `<svg width="16" height="16"><g><path d="M0 0 L${i} ${i}"/><path d="M1 1 L2 2"/><circle cx="4" cy="4" r="2"/></g></svg>`,
+        ).join("");
+        const scripts = Array.from(
+          { length: 40 },
+          (_, i) =>
+            `<script>window.__noise_${i} = "${"x".repeat(400)}";</script>`,
+        ).join("");
+        const nextPayload = JSON.stringify({
+          props: {
+            pageProps: {
+              story: {
+                body: [
+                  {
+                    text: "Embedded story paragraph preserved even when thousands of SVG and script nodes are skipped during fast capture.",
+                  },
+                ],
+              },
+            },
+          },
+        });
+        const ldPayload = JSON.stringify({
+          "@type": "NewsArticle",
+          articleBody:
+            "Structured ld+json article body preserved during fast capture.",
+        });
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head>
+              <title>Huge SVG Portal</title>
+              <style>${".noise { color: red; }\n".repeat(200)}</style>
+              <script type="application/ld+json">${ldPayload}</script>
+              <script id="__NEXT_DATA__" type="application/json">${nextPayload}</script>
+            </head>
+            <body>
+              <main><h1>Huge SVG Portal</h1><p>Primary portal content rendered cleanly with plenty of prose.</p>${svgs}</main>
+              ${scripts}
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (pathname === "/overlay") {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head>
+              <title>Overlay Page</title>
+              <style>
+                #target-btn { position: fixed; top: 20px; left: 20px; width: 160px; height: 44px; z-index: 1; }
+                #sticky-cover { position: fixed; top: 0; left: 0; width: 300px; height: 100px; background: rgba(0,0,0,0.4); z-index: 9999; }
+              </style>
+            </head>
+            <body>
+              <div id="sticky-cover" onclick="window.__coverHit = (window.__coverHit || 0) + 1">Sticky Header Overlay</div>
+              <button id="target-btn" onclick="window.__overlayClicked = (window.__overlayClicked || 0) + 1">Covered Action</button>
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
       return new Response("Not found", { status: 404 });
     },
   });
@@ -179,6 +244,13 @@ test("BrowseSession achieves zero DOM mutations across snapshot, duplicate-role 
     const compact = await session.snapshot({ interactiveOnly: true });
     expect(compact.tree).toContain('@e1 [button] "Add"');
     expect(compact.tree).toContain('@e2 [button] "Add"');
+    const nextLink = compact.refs.find(
+      (r) => r.role === "link" && r.name === "Next Page",
+    );
+    expect(nextLink?.url).toBe("/other");
+    expect(compact.tree).toContain(
+      `${nextLink!.ref} [link] "Next Page" -> /other`,
+    );
 
     // Duplicate-role disambiguation: click second "Add" (@e2), then first (@e1).
     const addRefs = compact.refs.filter(
@@ -443,3 +515,48 @@ test("BrowseSession Phase 2: tabs, recon, shot, state persistence, and self-heal
     await restored.close();
   }
 }, 25000);
+
+test("fast capture skips SVG/script bloat while preserving __NEXT_DATA__/ld+json, and click recovers from overlays", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/huge-svg");
+    const t0 = performance.now();
+    const read = await session.read();
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(read.text).toContain("Primary portal content");
+    expect(read.rawHtml).toContain('id="__NEXT_DATA__"');
+    expect(read.rawHtml).toContain('type="application/ld+json"');
+    expect(read.rawHtml).not.toContain("<svg");
+    expect(read.rawHtml).not.toContain("window.__noise_0");
+
+    // Overlay-intercepted click recovers via force retry without hanging 30s, and supports explicit force: true.
+    await session.open(site.origin + "/overlay");
+    const snap = await session.snapshot({ interactiveOnly: true });
+    const btnRef = snap.refs.find((r) => r.name === "Covered Action")!;
+    const c0 = performance.now();
+    await session.click(btnRef.ref, { timeoutMs: 3000 });
+    expect(performance.now() - c0).toBeLessThan(3000);
+    expect(
+      (
+        await session.eval(
+          "(window.__overlayClicked || 0) + (window.__coverHit || 0)",
+        )
+      ).value,
+    ).toBe(1);
+
+    await session.click("#target-btn", { force: true, timeoutMs: 2000 });
+    expect(
+      (
+        await session.eval(
+          "(window.__overlayClicked || 0) + (window.__coverHit || 0)",
+        )
+      ).value,
+    ).toBe(2);
+  } finally {
+    await session.close();
+  }
+}, 20000);

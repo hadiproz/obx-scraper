@@ -1,6 +1,10 @@
 import { marked } from "marked";
 import { inspectHtml } from "../acquire/html";
+import { ObxError } from "../runtime/deadline";
+import { extractEmbeddedArticle } from "./embedded";
 import { streamHtml } from "./html-stream";
+
+const MAX_DEFUDDLE_BYTES = 1_500_000;
 
 export interface CompileOptions {
   url?: string;
@@ -8,6 +12,7 @@ export interface CompileOptions {
   onlyMainContent?: boolean;
   contentSelector?: string;
   maxMarkdownBytes?: number;
+  format?: "markdown" | "text" | "html" | "rawHtml" | "json";
 }
 export interface Metadata {
   readonly title: string;
@@ -35,6 +40,7 @@ export interface CompiledDocument {
   readonly blocks: readonly Block[];
   readonly gear: "html-stream" | "defuddle";
   readonly truncated: boolean;
+  readonly warnings?: readonly string[];
   readonly timingMs: number;
 }
 
@@ -75,14 +81,24 @@ export async function compileHtml(
   opts: CompileOptions = {},
 ): Promise<CompiledDocument> {
   const start = performance.now();
-  const gear =
-    opts.mode === "full" || opts.onlyMainContent === false
-      ? "html-stream"
-      : "defuddle";
+  const wantMain = opts.mode !== "full" && opts.onlyMainContent !== false;
+  let gear: "html-stream" | "defuddle" = wantMain ? "defuddle" : "html-stream";
   let markdown: string,
     metadata: Metadata,
     truncated = false;
-  if (gear === "html-stream") {
+  const warnings: string[] = [];
+
+  if (
+    gear === "defuddle" &&
+    rawHtml.length > MAX_DEFUDDLE_BYTES &&
+    opts.contentSelector === undefined
+  ) {
+    gear = "html-stream";
+    const full = streamHtml(rawHtml, opts.maxMarkdownBytes);
+    markdown = full.markdown;
+    metadata = { title: full.title };
+    truncated = full.truncated;
+  } else if (gear === "html-stream") {
     let input = rawHtml;
     if (opts.contentSelector !== undefined) {
       const { parsePage } = await import("./defuddle");
@@ -93,16 +109,47 @@ export async function compileHtml(
     metadata = { title: full.title };
     truncated = full.truncated;
   } else {
-    const { mainContent } = await import("./defuddle");
-    ({ markdown, metadata } = await mainContent(
-      rawHtml,
-      opts.url ?? "about:blank",
-      opts.contentSelector,
-    ));
+    try {
+      const { mainContent } = await import("./defuddle");
+      ({ markdown, metadata } = await mainContent(
+        rawHtml,
+        opts.url ?? "about:blank",
+        opts.contentSelector,
+      ));
+    } catch (error) {
+      if (error instanceof ObxError) throw error;
+      gear = "html-stream";
+      const full = streamHtml(rawHtml, opts.maxMarkdownBytes);
+      markdown = full.markdown;
+      metadata = { title: full.title };
+      truncated = full.truncated;
+    }
   }
-  const parsed = parseMarkdown(markdown);
+
+  let parsed = parseMarkdown(markdown);
+  const targetFormat = opts.format ?? "markdown";
+  if (
+    wantMain &&
+    (targetFormat === "markdown" || targetFormat === "text") &&
+    parsed.text.length < 1200
+  ) {
+    const embedded = extractEmbeddedArticle(rawHtml);
+    if (
+      embedded &&
+      embedded.text.length >= 500 &&
+      embedded.text.length >= parsed.text.length * 1.5
+    ) {
+      markdown = embedded.markdown;
+      parsed = parseMarkdown(markdown);
+      warnings.push(
+        "Used embedded JSON article content (rendered DOM appeared truncated)",
+      );
+    }
+  }
+
   freeze(parsed.blocks);
   freeze(metadata);
+  if (warnings.length) Object.freeze(warnings);
   return Object.freeze({
     ...parsed,
     markdown,
@@ -110,6 +157,7 @@ export async function compileHtml(
     rawHtml,
     gear,
     truncated,
+    ...(warnings.length ? { warnings } : {}),
     timingMs: performance.now() - start,
   });
 }

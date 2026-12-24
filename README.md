@@ -53,7 +53,7 @@ The last command resumes the `docs` run from the table. Use the same state direc
 
 ### Interactive browser (`obx browse`)
 
-`obx browse` runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs, `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).
+`obx browse` runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs and link `/url:` targets, `click` auto-recovers from sticky/overlay interception (or pass `--force`), `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler with automatic embedded JSON (`ld+json` / `__NEXT_DATA__`) fallback when rendered DOM is truncated, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).
 
 ```sh
 bin/obx browse open https://example.org --state auth.json

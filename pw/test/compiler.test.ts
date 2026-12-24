@@ -139,3 +139,111 @@ test("an explicit selector is honored and a selector miss never falls back", asy
     ).rejects.toMatchObject({ code: "INVALID_SELECTOR" });
   }
 });
+
+test("embedded JSON fallback recovers truncated ld+json and __NEXT_DATA__ articles without overriding full DOM", async () => {
+  const richParagraph =
+    "Coastal restoration teams measured significant sediment recovery across the northern marsh after tidal gates were reopened in spring. ".repeat(
+      6,
+    );
+  const ldHtml = `<!doctype html><html><head><title>Marsh Recovery</title>
+    <script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org",
+      "@graph": [
+        { "@type": "WebSite", name: "Daily Field" },
+        {
+          "@type": "NewsArticle",
+          headline: "Marsh Recovery",
+          articleBody: [richParagraph],
+        },
+      ],
+    })}</script></head>
+    <body><article><h1>Marsh Recovery</h1><p>Regional agencies published a brief summary of spring restoration work along the northern estuary. Subscribe to continue reading the complete field report and full dataset.</p></article></body></html>`;
+
+  const ldDoc = await compileHtml(ldHtml, { url: "https://example.org/marsh" });
+  expect(ldDoc.text).toContain("Coastal restoration teams measured");
+  expect(ldDoc.warnings).toContain(
+    "Used embedded JSON article content (rendered DOM appeared truncated)",
+  );
+
+  const nextHtml = `<!doctype html><html><head><title>Next Story</title>
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          story: {
+            aiSummary: [
+              "Grid operators added record battery capacity across regional substations this quarter.",
+            ],
+            body: [
+              { type: "css", text: ".hero { display: flex; margin: 0; }" },
+              { type: "url", text: "https://cdn.example.org/banner.png" },
+              {
+                type: "paragraph",
+                text: "Utility engineers commissioned four new lithium iron phosphate storage sites designed to absorb midday solar peaks and stabilize evening demand across the coastal corridor.",
+              },
+              {
+                type: "paragraph",
+                text: "Independent monitors reported that wholesale price volatility declined sharply during the first sixty days of operation while backup diesel dispatch dropped to historic lows.",
+              },
+              {
+                type: "paragraph",
+                text: "Additional interconnection upgrades are scheduled for autumn so rural feeders can draw directly from the new storage reserves during storm outages.",
+              },
+            ],
+          },
+        },
+      },
+    })}</script></head>
+    <body><main><p>Short teaser.</p></main></body></html>`;
+
+  const nextDoc = await compileHtml(nextHtml, {
+    url: "https://example.org/grid",
+  });
+  expect(nextDoc.markdown).toContain("- Grid operators added record battery");
+  expect(nextDoc.text).toContain("Utility engineers commissioned four new");
+  expect(nextDoc.text).not.toContain("display: flex");
+  expect(nextDoc.text).not.toContain("https://cdn.example.org/banner.png");
+  expect(nextDoc.warnings).toContain(
+    "Used embedded JSON article content (rendered DOM appeared truncated)",
+  );
+
+  // When rendered DOM is already rich (>= 1200 chars), never override with embedded JSON.
+  const fullDomBody =
+    "Rendered DOM already contains the full, authoritative investigation with interviews, field measurements, and peer-reviewed conclusions. ".repeat(
+      14,
+    );
+  const fullDomHtml = `<!doctype html><html><head><title>Full Article</title>
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          story: {
+            body: [
+              {
+                text: "Different embedded JSON copy that should not win. ".repeat(
+                  40,
+                ),
+              },
+            ],
+          },
+        },
+      },
+    })}</script></head>
+    <body><article><h1>Full Article</h1><p>${fullDomBody}</p></article></body></html>`;
+  const fullDoc = await compileHtml(fullDomHtml, {
+    url: "https://example.org/full",
+  });
+  expect(fullDoc.text).toContain("authoritative investigation");
+  expect(fullDoc.text).not.toContain("Different embedded JSON copy");
+  expect(fullDoc.warnings).toBeUndefined();
+});
+
+test("huge HTML falls back cleanly from Defuddle to streaming html-stream", async () => {
+  const huge =
+    "<!doctype html><html><head><title>Huge</title></head><body><main><p>" +
+    "word ".repeat(320_000) +
+    "</p></main></body></html>";
+  expect(huge.length).toBeGreaterThan(1_500_000);
+  const doc = await compileHtml(huge, { url: "https://example.org/huge" });
+  expect(doc.gear).toBe("html-stream");
+  expect(doc.metadata.title).toBe("Huge");
+  expect(doc.text.length).toBeGreaterThan(1000);
+});

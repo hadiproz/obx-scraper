@@ -34,6 +34,7 @@ export interface BrowseRef {
   epoch: string;
   role: Role;
   name: string;
+  url?: string;
   nth: number;
   scope?: string;
   frameSelector?: string;
@@ -80,6 +81,7 @@ export interface BrowseWaitOptions {
 
 export interface BrowseActionOptions {
   heal?: boolean;
+  force?: boolean;
   timeoutMs?: number;
 }
 
@@ -626,6 +628,7 @@ export class BrowseSession {
         epoch: recipe.epoch,
         role: recipe.role,
         name: recipe.name,
+        ...(recipe.url ? { url: recipe.url } : {}),
         nth,
         scope: recipe.scope,
         frameSelector: recipe.frameSelector,
@@ -635,14 +638,14 @@ export class BrowseSession {
         ref,
         role: recipe.role,
         name: recipe.name,
+        ...(recipe.url ? { url: recipe.url } : {}),
         nth,
         ...(recipe.scope ? { scope: recipe.scope } : {}),
       });
-      compactLines.push(
-        recipe.name
-          ? `${ref} [${recipe.role}] ${JSON.stringify(recipe.name)}`
-          : `${ref} [${recipe.role}]`,
-      );
+      const baseLine = recipe.name
+        ? `${ref} [${recipe.role}] ${JSON.stringify(recipe.name)}`
+        : `${ref} [${recipe.role}]`;
+      compactLines.push(recipe.url ? `${baseLine} -> ${recipe.url}` : baseLine);
     }
 
     this.refsByPage.set(page, nextRefs);
@@ -757,7 +760,35 @@ export class BrowseSession {
           checkEpoch(page, entry.epoch);
           switch (kind) {
             case "click":
-              await handle.click(opts);
+              if (options.force) {
+                await handle.click({
+                  force: true,
+                  timeout: deadline.timeout(),
+                });
+              } else {
+                const strictTimeout = Math.min(
+                  8_000,
+                  Math.max(500, Math.floor(deadline.timeout() / 2)),
+                );
+                try {
+                  await handle.click({ timeout: strictTimeout });
+                } catch (err) {
+                  if (
+                    deadline.signal().aborted ||
+                    deadline.remainingMs() <= 200
+                  )
+                    throw err;
+                  await handle
+                    .scrollIntoViewIfNeeded({
+                      timeout: Math.min(2_000, deadline.timeout()),
+                    })
+                    .catch(() => {});
+                  await handle.click({
+                    force: true,
+                    timeout: deadline.timeout(),
+                  });
+                }
+              }
               break;
             case "hover":
               await handle.hover(opts);
@@ -783,35 +814,72 @@ export class BrowseSession {
         options.heal !== false && (kind === "click" || kind === "fill")
           ? { state: this.state, identityKey: this.identityKey }
           : undefined;
-      const action =
-        kind === "fill"
-          ? {
-              kind: "fill" as const,
-              selector: target,
-              value: payload.value ?? "",
-              timeoutMs: deadline.timeout(),
-            }
-          : kind === "press"
+      if (kind === "click" && options.force) {
+        const locator = page.locator(target).first();
+        await deadline.run(async () => {
+          await locator
+            .scrollIntoViewIfNeeded({
+              timeout: Math.min(2_000, deadline.timeout()),
+            })
+            .catch(() => {});
+          await locator.click({ force: true, timeout: deadline.timeout() });
+        });
+      } else {
+        const strictClickTimeout =
+          kind === "click"
+            ? Math.min(8_000, Math.max(500, Math.floor(deadline.timeout() / 2)))
+            : deadline.timeout();
+        const action =
+          kind === "fill"
             ? {
-                kind: "press" as const,
+                kind: "fill" as const,
                 selector: target,
-                key: payload.key ?? "",
+                value: payload.value ?? "",
                 timeoutMs: deadline.timeout(),
               }
-            : kind === "selectOption"
+            : kind === "press"
               ? {
-                  kind: "selectOption" as const,
+                  kind: "press" as const,
                   selector: target,
-                  value: payload.value ?? "",
+                  key: payload.key ?? "",
                   timeoutMs: deadline.timeout(),
                 }
-              : { kind, selector: target, timeoutMs: deadline.timeout() };
-      const receipt = await executeAction(page, action, deadline, context);
-      if (receipt.status !== "confirmed")
-        throw new ObxError(
-          receipt.error ?? "ACTION_FAILED",
-          `${kind} failed on ${target}`,
-        );
+              : kind === "selectOption"
+                ? {
+                    kind: "selectOption" as const,
+                    selector: target,
+                    value: payload.value ?? "",
+                    timeoutMs: deadline.timeout(),
+                  }
+                : { kind, selector: target, timeoutMs: strictClickTimeout };
+        const receipt = await executeAction(page, action, deadline, context);
+        if (receipt.status !== "confirmed") {
+          if (
+            kind === "click" &&
+            !deadline.signal().aborted &&
+            deadline.remainingMs() > 200 &&
+            (await page.locator(target).count()) > 0
+          ) {
+            const locator = page.locator(target).first();
+            await deadline.run(async () => {
+              await locator
+                .scrollIntoViewIfNeeded({
+                  timeout: Math.min(2_000, deadline.timeout()),
+                })
+                .catch(() => {});
+              await locator.click({
+                force: true,
+                timeout: deadline.timeout(),
+              });
+            });
+          } else {
+            throw new ObxError(
+              receipt.error ?? "ACTION_FAILED",
+              `${kind} failed on ${target}`,
+            );
+          }
+        }
+      }
     }
     const title = await deadline.run(() => page.title());
     return { ok: true as const, target, url: page.url(), title };
@@ -935,7 +1003,11 @@ export class BrowseSession {
   async read(options: BrowseReadOptions = {}): Promise<PageRead> {
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
-    const doc = await capture(page, {}, deadline);
+    const doc = await capture(
+      page,
+      { preserveRaw: options.format === "rawHtml" },
+      deadline,
+    );
     validateUrl(doc.url, this.allowPrivate);
     return deadline.run(() =>
       project(
@@ -1113,6 +1185,7 @@ export class BrowseSession {
         case "click":
           result = await this.click(step.target, {
             heal: step.heal,
+            force: step.force,
             timeoutMs: step.timeoutMs,
           });
           break;

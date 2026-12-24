@@ -164,7 +164,13 @@ export async function openBrowserPage(
           ),
         );
       }
-      const doc = initialCapture ?? (await capture(page, request, deadline));
+      const doc =
+        initialCapture ??
+        (await capture(
+          page,
+          { ...request, preserveRaw: request.format === "rawHtml" },
+          deadline,
+        ));
       initialCapture = undefined;
       const { url: finalUrl, bytes, ...document } = doc;
       validateUrl(finalUrl, allowPrivate);
@@ -253,7 +259,11 @@ export async function openBrowserPage(
     ) {
       let blocked = status === 403;
       if (!blocked) {
-        initialCapture = await capture(page, request, deadline);
+        initialCapture = await capture(
+          page,
+          { ...request, preserveRaw: request.format === "rawHtml" },
+          deadline,
+        );
         blocked = isBotBlock(initialCapture.rawHtml);
       }
       if (blocked && deadline.remainingMs() > 5000) {

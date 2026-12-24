@@ -264,6 +264,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       case "click": {
         const res = await session.click(String(params.target ?? ""), {
           heal: params.heal as boolean | undefined,
+          force: params.force as boolean | undefined,
           timeoutMs: params.timeoutMs as number | undefined,
         });
         writeMeta();
