@@ -77,6 +77,14 @@ export {
   type BrowseReadOptions,
   type BrowseWaitOptions,
   type BrowseActionOptions,
+  type BrowseTabInfo,
+  type ReconRequest,
+  type ReconConsole,
+  type ReconError,
+  type BrowseReconResult,
+  type BrowseShotOptions,
+  type BrowseShotResult,
+  type BrowseStateSaveResult,
   type BrowseStep,
 } from "./browse/session";
 export {

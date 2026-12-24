@@ -27,8 +27,29 @@ const server = Bun.serve({
               <span id="count">0</span>
               <input id="note" aria-label="Note" type="text" />
             </main>
+            <script>
+              console.log("cli-recon-log");
+              fetch("/api/ping").then((r) => r.json());
+              localStorage.setItem("cliKey", "persisted");
+            </script>
           </body>
         </html>`,
+        {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "set-cookie": "cli_tok=xyz; Path=/",
+          },
+        },
+      );
+    }
+    if (pathname === "/api/ping") {
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (pathname === "/check-state") {
+      return new Response(
+        `<!doctype html><html><head><title>Check</title></head><body><div id="out">${req.headers.get("cookie") ?? ""}</div><script>window.__cliKey = localStorage.getItem("cliKey");</script></body></html>`,
         { headers: { "content-type": "text/html; charset=utf-8" } },
       );
     }
@@ -232,3 +253,137 @@ test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exi
   expect(closed.exit).toBe(0);
   expect(JSON.parse(closed.out).data.stopped).toBe(true);
 }, 25000);
+
+test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state save/--state round-trip", async () => {
+  const s1 = "cli-p2-a";
+  const s2 = "cli-p2-b";
+  const statePath = join(root, "cli-state.json");
+  const shotPath = join(root, "cli-shot.png");
+
+  const opened = await runCmd(obxbBin, [
+    "open",
+    base + "/app",
+    "--session",
+    s1,
+    "--allow-private-network",
+    "--json",
+  ]);
+  expect(opened.exit).toBe(0);
+
+  // Tabs new / list / switch / close.
+  const newTab = await runCmd(obxbBin, [
+    "tabs",
+    "new",
+    base + "/check-state",
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(newTab.exit).toBe(0);
+  expect(JSON.parse(newTab.out).data.index).toBe(1);
+
+  const tabList = await runCmd(obxbBin, [
+    "tabs",
+    "list",
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(tabList.exit).toBe(0);
+  expect(JSON.parse(tabList.out).data.tabs).toHaveLength(2);
+
+  expect(
+    (await runCmd(obxbBin, ["tabs", "switch", "0", "--session", s1, "--json"]))
+      .exit,
+  ).toBe(0);
+  expect(
+    (await runCmd(obxbBin, ["tabs", "close", "1", "--session", s1, "--json"]))
+      .exit,
+  ).toBe(0);
+
+  // Recon.
+  const recon = await runCmd(obxbBin, [
+    "recon",
+    "--limit",
+    "20",
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(recon.exit).toBe(0);
+  const reconData = JSON.parse(recon.out).data;
+  expect(
+    reconData.apiEndpoints.some((r: { url: string }) =>
+      r.url.endsWith("/api/ping"),
+    ),
+  ).toBe(true);
+  expect(
+    reconData.console.some((c: { text: string }) =>
+      c.text.includes("cli-recon-log"),
+    ),
+  ).toBe(true);
+
+  // Shot + conflict exit 2.
+  const shot = await runCmd(obxbBin, [
+    "shot",
+    "-o",
+    shotPath,
+    "--full-page",
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(shot.exit).toBe(0);
+  expect(await Bun.file(shotPath).exists()).toBe(true);
+
+  const badShot = await runCmd(obxbBin, [
+    "shot",
+    "--ref",
+    "@e1",
+    "--full-page",
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(badShot.exit).toBe(2);
+
+  // State save + load into a second session via --state.
+  const saved = await runCmd(obxbBin, [
+    "state",
+    "save",
+    statePath,
+    "--session",
+    s1,
+    "--json",
+  ]);
+  expect(saved.exit).toBe(0);
+  expect(JSON.parse(saved.out).data.cookies).toBeGreaterThanOrEqual(1);
+
+  await runCmd(obxbBin, ["close", "--session", s1, "--json"]);
+
+  const loaded = await runCmd(obxbBin, [
+    "open",
+    base + "/check-state",
+    "--state",
+    statePath,
+    "--session",
+    s2,
+    "--allow-private-network",
+    "--json",
+  ]);
+  expect(loaded.exit).toBe(0);
+
+  const check = await runCmd(obxbBin, [
+    "eval",
+    "({ cookie: document.getElementById('out').textContent, key: window.__cliKey })",
+    "--session",
+    s2,
+    "--json",
+  ]);
+  expect(check.exit).toBe(0);
+  const val = JSON.parse(check.out).data.value;
+  expect(val.cookie).toContain("cli_tok=xyz");
+  expect(val.key).toBe("persisted");
+
+  await runCmd(obxbBin, ["close", "--session", s2, "--json"]);
+}, 30000);

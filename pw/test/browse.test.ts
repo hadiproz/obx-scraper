@@ -69,6 +69,82 @@ function browseFixture() {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (pathname === "/recon-page") {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head>
+              <title>Recon Page</title>
+            </head>
+            <body>
+              <main><h1>Recon Page</h1></main>
+              <script src="/app.js"></script>
+              <script>
+                console.log("recon-hello");
+                fetch("/api/items").then((r) => r.json());
+              </script>
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (pathname === "/app.js") {
+        return new Response("window.__loaded = true;", {
+          headers: { "content-type": "application/javascript" },
+        });
+      }
+      if (pathname === "/api/items") {
+        return new Response(JSON.stringify({ items: [1, 2, 3] }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (pathname === "/state-seed") {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head><title>State Seed</title></head>
+            <body>
+              <main>Seeded</main>
+              <script>localStorage.setItem("theme", "dark");</script>
+            </body>
+          </html>`,
+          {
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "set-cookie": "sid=abc123; Path=/",
+            },
+          },
+        );
+      }
+      if (pathname === "/state-check") {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head><title>State Check</title></head>
+            <body>
+              <div id="cookie">${req.headers.get("cookie") ?? ""}</div>
+              <div id="theme"></div>
+              <script>document.getElementById("theme").textContent = localStorage.getItem("theme") || "";</script>
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (pathname === "/heal") {
+        const drifted = new URL(req.url).searchParams.get("drifted") === "1";
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head><title>Heal Page</title></head>
+            <body>
+              <main>
+                <button id="${drifted ? "buy-v2" : "buy-v1"}" data-testid="checkout-btn" aria-label="Complete Purchase" onclick="window.__bought = true">Complete Purchase</button>
+              </main>
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
       return new Response("Not found", { status: 404 });
     },
   });
@@ -238,3 +314,132 @@ test("Browse daemon supports warm RPC, stale socket cleanup, and auto-idle shutd
   expect(await listSessions(tempDir)).toEqual([]);
   await stopSession("idle-test", tempDir);
 }, 20000);
+
+test("BrowseSession Phase 2: tabs, recon, shot, state persistence, and self-healing hints", async () => {
+  const stateFile = join(tempDir, "storage-state.json");
+  const hintDb = join(tempDir, "heal-hints.sqlite");
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: hintDb,
+  });
+  try {
+    // 1. Multi-tab management: open, new, list, switch, close (including closing last tab safely).
+    await session.open(site.origin + "/page");
+    const tab1 = await session.tabsNew(site.origin + "/other");
+    expect(tab1.index).toBe(1);
+    expect(tab1.title).toBe("Other Page");
+
+    const listed = await session.tabsList();
+    expect(listed.tabs).toHaveLength(2);
+    expect(listed.activeIndex).toBe(1);
+
+    await session.tabsSwitch(0);
+    expect((await session.tabsList()).activeIndex).toBe(0);
+    expect(session.url).toContain("/page");
+
+    const closed1 = await session.tabsClose(1);
+    expect(closed1.remaining).toBe(1);
+    const closedLast = await session.tabsClose(0);
+    expect(closedLast.remaining).toBe(1); // Safe fallback blank tab.
+
+    // 2. Recon: network requests, API endpoint classification, console logs, and readOnly act support.
+    await session.open(site.origin + "/recon-page");
+    await session.wait({ ms: 150 });
+    const recon = await session.recon({ limit: 50 });
+    expect(recon.requests.some((r) => r.url.endsWith("/app.js"))).toBe(true);
+    expect(recon.apiEndpoints.some((r) => r.url.endsWith("/api/items"))).toBe(
+      true,
+    );
+    expect(recon.apiEndpoints.some((r) => r.url.endsWith("/app.js"))).toBe(
+      false,
+    );
+    expect(recon.console.some((c) => c.text.includes("recon-hello"))).toBe(
+      true,
+    );
+    const reconAct = await session.act([{ kind: "recon", limit: 20 }], {
+      readOnly: true,
+    });
+    expect(reconAct.ok).toBe(true);
+
+    // 3. Shot: viewport/fullPage, ref, selector, pdf, and conflicting options.
+    await session.open(site.origin + "/page");
+    await session.snapshot({ interactiveOnly: true });
+    const fullPng = await session.shot({
+      path: join(tempDir, "full.png"),
+      fullPage: true,
+    });
+    expect(fullPng.format).toBe("png");
+    expect(fullPng.bytes).toBeGreaterThan(100);
+
+    const refPng = await session.shot({
+      path: join(tempDir, "ref.png"),
+      ref: "@e1",
+    });
+    expect(refPng.bytes).toBeGreaterThan(50);
+
+    const selPng = await session.shot({
+      path: join(tempDir, "sel.png"),
+      selector: "#dups",
+    });
+    expect(selPng.bytes).toBeGreaterThan(50);
+
+    const pdfShot = await session.shot({
+      path: join(tempDir, "page.pdf"),
+      pdf: true,
+    });
+    expect(pdfShot.format).toBe("pdf");
+    expect(pdfShot.bytes).toBeGreaterThan(100);
+
+    await expect(
+      session.shot({ ref: "@e1", selector: "#dups" }),
+    ).rejects.toMatchObject({ code: "INVALID_OPTION" });
+    await expect(
+      session.shot({ ref: "@e1", fullPage: true }),
+    ).rejects.toMatchObject({ code: "INVALID_OPTION" });
+
+    // 4. Storage state save.
+    await session.open(site.origin + "/state-seed");
+    const saved = await session.stateSave(stateFile);
+    expect(saved.cookies).toBeGreaterThanOrEqual(1);
+    expect(saved.origins).toBeGreaterThanOrEqual(1);
+
+    // 5. SQLite self-healing hints: record on #buy-v1, then heal when drifted to #buy-v2.
+    await session.open(site.origin + "/heal");
+    await session.click("#buy-v1");
+    expect((await session.eval("window.__bought")).value).toBe(true);
+
+    // Reload same route with drifted ID (#buy-v1 -> #buy-v2).
+    // Note: routeKey uses pathname + search, so mutate ID in-place on same route URL.
+    await session.open(site.origin + "/heal");
+    await session.eval("document.getElementById('buy-v1').id = 'buy-v2'");
+    // With heal: false, #buy-v1 must fail.
+    await expect(
+      session.click("#buy-v1", { heal: false, timeoutMs: 800 }),
+    ).rejects.toThrow();
+    // With default heal: true, #buy-v1 self-heals to #buy-v2 via SQLite hint!
+    await session.click("#buy-v1");
+    expect((await session.eval("window.__bought")).value).toBe(true);
+  } finally {
+    await session.close();
+  }
+
+  // 4b. Load saved storage state in a brand-new session and verify cookie + localStorage round-trip.
+  const restored = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+    storageStatePath: stateFile,
+  });
+  try {
+    await restored.open(site.origin + "/state-check");
+    const cookieText = (
+      await restored.eval("document.getElementById('cookie').textContent")
+    ).value;
+    const themeText = (
+      await restored.eval("document.getElementById('theme').textContent")
+    ).value;
+    expect(String(cookieText)).toContain("sid=abc123");
+    expect(themeText).toBe("dark");
+  } finally {
+    await restored.close();
+  }
+}, 25000);

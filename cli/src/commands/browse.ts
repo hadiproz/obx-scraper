@@ -5,8 +5,12 @@ import {
   stopAllSessions,
   stopSession,
   validateSessionName,
+  type BrowseReconResult,
+  type BrowseShotResult,
   type BrowseSnapshotResult,
+  type BrowseStateSaveResult,
   type BrowseStep,
+  type BrowseTabInfo,
   type DaemonStartOptions,
   type PageRead,
 } from "@obx/core";
@@ -45,6 +49,11 @@ const browseFlags = {
   text: str,
   "text-gone": str,
   url: str,
+  limit: str,
+  "full-page": bool,
+  ref: str,
+  pdf: bool,
+  state: str,
 };
 
 const MUTATING_COMMANDS = new Set(["click", "fill", "press", "select", "eval"]);
@@ -52,15 +61,21 @@ const MUTATING_COMMANDS = new Set(["click", "fill", "press", "select", "eval"]);
 export const help = `obx browse <subcommand> [args] [options]
 
 Subcommands:
-  open <url>                          Open URL in warm Obscura session
+  open <url> [--state PATH]           Open URL in warm Obscura session
   close [--all]                       Close active session (or all sessions)
   sessions                            List live browse sessions
+  tabs [list|new [url]|switch <idx>|close [idx]]
+                                      Manage tabs in the active session
   snapshot [--scope CSS] [--interactive] [--timeout ms]
                                       Zero-DOM-mutation ARIA snapshot with @eN refs
   read [--query Q] [--full] [--redact-pii] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
                                       Compile page via Two-Gear Compiler
-  click <target> [--no-heal]          Click @eN ref or CSS selector
-  fill <target> <text> [--no-heal]    Fill @eN ref or CSS selector
+  recon [--limit N]                   Inspect live network requests, API endpoints, console logs, and errors
+  shot [-o PATH] [--full-page] [--ref @eN | --selector CSS] [--pdf]
+                                      Capture viewport, full-page, element, or PDF screenshot
+  state save <path>                   Export session cookies and localStorage to JSON (0600)
+  click <target> [--no-heal]          Click @eN ref or CSS selector (self-healing enabled by default)
+  fill <target> <text> [--no-heal]    Fill @eN ref or CSS selector (self-healing enabled by default)
   press <target> <key>                Press key on @eN ref or CSS selector
   select <target> <value>             Select option on @eN ref or CSS selector
   hover <target>                      Hover @eN ref or CSS selector
@@ -74,6 +89,7 @@ Subcommands:
 Common options:
   --session <name>                    Session name (default: "default")
   --idle-timeout <sec>                Auto-shutdown idle timeout in seconds (default: 300)
+  --state <path>                      Load saved cookies/localStorage JSON on session launch
   --read-only                         Block mutating actions (exit 2)
   --platform <windows|macos|linux|host>
   --identity <name>                   Saved Obscura identity
@@ -98,6 +114,7 @@ function daemonOptions(
     ),
     allowPrivateNetwork: Boolean(f["allow-private-network"]),
     statePath: f["state-path"] as string | undefined,
+    storageStatePath: f.state as string | undefined,
     platform: choice(f.platform as string | undefined, [
       "windows",
       "macos",
@@ -196,6 +213,121 @@ export async function run(args: string[]) {
       return {
         data: { session, ...data },
         text: `${data.title || data.url} (${data.url})`,
+      };
+    }
+
+    case "tabs": {
+      const [action = "list", arg] = rest;
+      if (rest.length > 2)
+        usage("obx browse tabs [list|new [url]|switch <index>|close [index]]");
+      switch (action) {
+        case "list": {
+          if (arg !== undefined)
+            usage("obx browse tabs list takes no arguments");
+          const data = (await callSession(session, "tabsList", {})) as {
+            activeIndex: number;
+            tabs: BrowseTabInfo[];
+          };
+          const text = data.tabs
+            .map(
+              (t) =>
+                `${t.active ? "*" : " "} [${t.index}] ${t.title || "(untitled)"} (${t.url})`,
+            )
+            .join("\n");
+          return { data, text: await present(text, f) };
+        }
+        case "new": {
+          const data = (await callSession(session, "tabsNew", {
+            url: arg,
+            timeoutMs,
+          })) as { index: number; url: string; title: string };
+          return {
+            data,
+            text: `Opened tab [${data.index}] ${data.url}`,
+          };
+        }
+        case "switch": {
+          const index = number(arg, "index", 0);
+          if (index === undefined)
+            usage("Expected tab index: obx browse tabs switch <index>");
+          const data = (await callSession(session, "tabsSwitch", {
+            index,
+          })) as { index: number; url: string; title: string };
+          return {
+            data,
+            text: `Switched to tab [${data.index}] ${data.url}`,
+          };
+        }
+        case "close": {
+          const index = number(arg, "index", 0);
+          const data = (await callSession(session, "tabsClose", {
+            index,
+          })) as {
+            closedIndex: number;
+            activeIndex: number;
+            remaining: number;
+          };
+          return {
+            data,
+            text: `Closed tab [${data.closedIndex}]; active [${data.activeIndex}] (${data.remaining} open)`,
+          };
+        }
+        default:
+          usage(
+            `Unknown tabs action "${action}". Expected list, new, switch, or close`,
+          );
+      }
+    }
+
+    case "recon": {
+      if (rest.length) usage("obx browse recon takes no positional arguments");
+      const limit = number(f.limit, "limit", 1);
+      const data = (await callSession(session, "recon", {
+        limit,
+      })) as BrowseReconResult;
+      const lines = [
+        `URL: ${data.url}`,
+        `Requests: ${data.requests.length} (API endpoints: ${data.apiEndpoints.length})`,
+        ...data.apiEndpoints.map(
+          (r) =>
+            `  API ${r.method} ${r.status ?? "-"} ${r.url}${r.contentType ? ` (${r.contentType})` : ""}`,
+        ),
+        `Console: ${data.console.length}, Errors: ${data.errors.length}`,
+      ];
+      return { data, text: await present(lines.join("\n"), f) };
+    }
+
+    case "shot": {
+      if (rest.length) usage("obx browse shot takes flags, not positionals");
+      if (f.ref && f.selector) usage("Conflicting --ref and --selector flags");
+      if ((f.ref || f.selector) && (f["full-page"] || f.pdf))
+        usage("Element capture cannot combine with --full-page or --pdf");
+      const data = (await callSession(session, "shot", {
+        path: f.out,
+        fullPage: Boolean(f["full-page"]),
+        ref: f.ref,
+        selector: f.selector,
+        pdf: Boolean(f.pdf),
+        timeoutMs,
+      })) as BrowseShotResult;
+      return {
+        data,
+        binary: true,
+        text: `Saved ${data.format.toUpperCase()} (${data.bytes} bytes) to ${data.path}`,
+      };
+    }
+
+    case "state": {
+      const [action, targetPath] = rest;
+      if (action !== "save" || rest.length !== 2 || !targetPath.trim())
+        usage("Expected: obx browse state save <path>");
+      const data = (await callSession(session, "stateSave", {
+        path: targetPath,
+        timeoutMs,
+      })) as BrowseStateSaveResult;
+      return {
+        data,
+        text: `Saved storage state (${data.cookies} cookies, ${data.origins} origins) to ${data.path}`,
       };
     }
 

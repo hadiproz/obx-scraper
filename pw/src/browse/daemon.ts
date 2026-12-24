@@ -328,6 +328,35 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         writeMeta();
         return res;
       }
+      case "tabsList":
+        return session.tabsList();
+      case "tabsNew": {
+        const res = await session.tabsNew(params.url as string | undefined, {
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
+      case "tabsSwitch": {
+        const res = await session.tabsSwitch(Number(params.index));
+        writeMeta();
+        return res;
+      }
+      case "tabsClose": {
+        const res = await session.tabsClose(
+          params.index === undefined ? undefined : Number(params.index),
+        );
+        writeMeta();
+        return res;
+      }
+      case "recon":
+        return session.recon({ limit: params.limit as number | undefined });
+      case "shot":
+        return session.shot(params as Parameters<BrowseSession["shot"]>[0]);
+      case "stateSave":
+        return session.stateSave(String(params.path ?? ""), {
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
       case "close":
         setTimeout(() => void shutdown(0), 10);
         return { ok: true, closed: true };

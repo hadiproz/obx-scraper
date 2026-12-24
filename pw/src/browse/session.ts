@@ -1,4 +1,13 @@
-import type { Page, Route } from "playwright-core";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+  ConsoleMessage,
+  Page,
+  Request,
+  Response,
+  Route,
+} from "playwright-core";
 import { resolveTarget, validateUrl } from "../acquire/network-policy";
 import { capture } from "../engine/capture";
 import { createConnection, type Connection } from "../engine/connection";
@@ -9,10 +18,13 @@ import { Deadline, ObxError } from "../runtime/deadline";
 import { project, type PageRead } from "../runtime/project";
 import type { ScrapeRequest } from "../runtime/request";
 import { StateDatabase } from "../state/database";
+import { lookupHint, saveHint } from "../state/hints";
+import { attributes, fingerprint, matches } from "../targets/fingerprint";
 import { checkEpoch, observePage } from "../targets/observe";
 
 export interface BrowseSessionOptions extends EngineOptions {
   statePath?: string;
+  storageStatePath?: string;
   identityKey?: string;
   timeoutMs?: number;
 }
@@ -71,6 +83,78 @@ export interface BrowseActionOptions {
   timeoutMs?: number;
 }
 
+export interface BrowseTabInfo {
+  index: number;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
+export interface ReconRequest {
+  url: string;
+  method: string;
+  resourceType: string;
+  status: number | null;
+  contentType: string | null;
+  ts: number;
+}
+
+export interface ReconConsole {
+  type: string;
+  text: string;
+  ts: number;
+}
+
+export interface ReconError {
+  message: string;
+  ts: number;
+}
+
+export interface BrowseReconResult {
+  url: string;
+  requests: ReconRequest[];
+  apiEndpoints: ReconRequest[];
+  console: ReconConsole[];
+  errors: ReconError[];
+}
+
+export interface BrowseShotOptions {
+  path?: string;
+  fullPage?: boolean;
+  ref?: string;
+  selector?: string;
+  pdf?: boolean;
+  timeoutMs?: number;
+}
+
+export interface BrowseShotResult {
+  path: string;
+  bytes: number;
+  format: "png" | "pdf";
+}
+
+export interface BrowseStateSaveResult {
+  path: string;
+  cookies: number;
+  origins: number;
+}
+
+interface StoredStorageState {
+  cookies?: Parameters<ReturnType<Page["context"]>["addCookies"]>[0];
+  origins?: {
+    origin: string;
+    localStorage?: { name: string; value: string }[];
+  }[];
+}
+
+interface PageTelemetry {
+  requests: ReconRequest[];
+  console: ReconConsole[];
+  errors: ReconError[];
+  byRequest: WeakMap<Request, ReconRequest>;
+  detach: () => void;
+}
+
 export type BrowseStep =
   | { kind: "open"; url: string; timeoutMs?: number }
   | ({ kind: "snapshot" } & BrowseSnapshotOptions)
@@ -87,7 +171,8 @@ export type BrowseStep =
       timeoutMs?: number;
     }
   | ({ kind: "wait" } & BrowseWaitOptions)
-  | { kind: "eval"; expression: string; timeoutMs?: number };
+  | { kind: "eval"; expression: string; timeoutMs?: number }
+  | { kind: "recon"; limit?: number };
 
 const MUTATING_STEPS = new Set<BrowseStep["kind"]>([
   "click",
@@ -96,6 +181,11 @@ const MUTATING_STEPS = new Set<BrowseStep["kind"]>([
   "select",
   "eval",
 ]);
+
+const MAX_TELEMETRY = 200;
+const STATIC_ASSET_RE =
+  /\.(?:js|mjs|cjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|map)(?:$|\?)/i;
+const API_PATH_RE = /\/(?:api|graphql|v\d+)\//i;
 
 const INTERACTIVE_LINE_RE =
   /^(\s*- (button|link|checkbox|combobox|radio|textbox|searchbox|option|switch|menuitem|tab|slider|spinbutton)(?: ("(?:[^"\\\n]|\\.)*"))?)(?=[: \n]|$)/;
@@ -147,26 +237,64 @@ function toJsonSafe(
   }
 }
 
+function pushBounded<T>(list: T[], item: T) {
+  list.push(item);
+  if (list.length > MAX_TELEMETRY) list.splice(0, list.length - MAX_TELEMETRY);
+}
+
+function isApiEndpoint(req: ReconRequest) {
+  if (STATIC_ASSET_RE.test(req.url)) return false;
+  if (req.resourceType === "xhr" || req.resourceType === "fetch") return true;
+  if (
+    req.contentType &&
+    /application\/(?:json|graphql|problem\+json)/i.test(req.contentType)
+  )
+    return true;
+  return API_PATH_RE.test(req.url);
+}
+
 export class BrowseSession {
   private readonly connection: Connection;
   private readonly state: StateDatabase;
   private readonly allowPrivate: boolean;
   private readonly defaultTimeoutMs: number;
-  private readonly identityKey?: string;
+  private readonly identityKey: string;
+  private readonly initialStorageState?: StoredStorageState;
   private readonly pages: Page[] = [];
   private readonly releases = new Map<Page, () => Promise<void>>();
   private readonly guards = new Map<Page, (route: Route) => Promise<void>>();
+  private readonly refsByPage = new WeakMap<Page, Map<string, BrowseRef>>();
+  private readonly statusByPage = new WeakMap<Page, number | null>();
+  private readonly telemetryByPage = new WeakMap<Page, PageTelemetry>();
+  private stateApplied = false;
   private activeIndex = 0;
-  private refs = new Map<string, BrowseRef>();
-  private currentStatus: number | null = null;
   private closed = false;
 
-  constructor(private readonly options: BrowseSessionOptions = {}) {
+  constructor(options: BrowseSessionOptions = {}) {
+    if (options.storageStatePath) {
+      let raw: string;
+      try {
+        raw = readFileSync(options.storageStatePath, "utf8");
+      } catch {
+        throw new ObxError(
+          "INVALID_OPTION",
+          `Cannot read storage state file: ${options.storageStatePath}`,
+        );
+      }
+      try {
+        this.initialStorageState = JSON.parse(raw) as StoredStorageState;
+      } catch {
+        throw new ObxError(
+          "INVALID_OPTION",
+          `Invalid storage state JSON: ${options.storageStatePath}`,
+        );
+      }
+    }
     this.connection = createConnection({ ...options, idleTimeoutMs: 0 });
     this.state = new StateDatabase(options.statePath);
     this.allowPrivate = options.allowPrivateNetwork ?? false;
     this.defaultTimeoutMs = options.timeoutMs ?? 30_000;
-    this.identityKey = options.identityKey ?? options.identity;
+    this.identityKey = options.identityKey ?? options.identity ?? "default";
   }
 
   private assertOpen() {
@@ -179,11 +307,105 @@ export class BrowseSession {
     return new Deadline(timeoutMs ?? this.defaultTimeoutMs);
   }
 
-  private async ensurePage(deadline: Deadline): Promise<Page> {
+  private attachTelemetry(page: Page): PageTelemetry {
+    const requests: ReconRequest[] = [];
+    const consoleLogs: ReconConsole[] = [];
+    const errors: ReconError[] = [];
+    const byRequest = new WeakMap<Request, ReconRequest>();
+
+    const onRequest = (req: Request) => {
+      const entry: ReconRequest = {
+        url: req.url(),
+        method: req.method(),
+        resourceType: req.resourceType(),
+        status: null,
+        contentType: null,
+        ts: Date.now(),
+      };
+      byRequest.set(req, entry);
+      pushBounded(requests, entry);
+    };
+    const onResponse = (res: Response) => {
+      const entry = byRequest.get(res.request());
+      if (entry) {
+        entry.status = res.status();
+        entry.contentType = res.headers()["content-type"] ?? null;
+      }
+    };
+    const onConsole = (msg: ConsoleMessage) => {
+      pushBounded(consoleLogs, {
+        type: msg.type(),
+        text: msg.text(),
+        ts: Date.now(),
+      });
+    };
+    const onPageError = (err: Error) => {
+      pushBounded(errors, {
+        message: err.message || String(err),
+        ts: Date.now(),
+      });
+    };
+
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    page.on("console", onConsole);
+    page.on("pageerror", onPageError);
+
+    const telemetry: PageTelemetry = {
+      requests,
+      console: consoleLogs,
+      errors,
+      byRequest,
+      detach: () => {
+        page.off("request", onRequest);
+        page.off("response", onResponse);
+        page.off("console", onConsole);
+        page.off("pageerror", onPageError);
+      },
+    };
+    this.telemetryByPage.set(page, telemetry);
+    return telemetry;
+  }
+
+  private async applyInitialStorageState(page: Page, deadline: Deadline) {
+    if (this.stateApplied || !this.initialStorageState) return;
+    this.stateApplied = true;
+    const context = page.context();
+    const { cookies, origins } = this.initialStorageState;
+    if (cookies?.length) {
+      await deadline.run(() => context.addCookies(cookies));
+    }
+    if (origins?.length) {
+      const map: Record<string, { name: string; value: string }[]> = {};
+      for (const entry of origins) {
+        if (entry?.origin && entry.localStorage?.length) {
+          map[entry.origin] = entry.localStorage;
+        }
+      }
+      if (Object.keys(map).length) {
+        await deadline.run(() =>
+          context.addInitScript((originMap) => {
+            const entries = originMap[window.location.origin];
+            if (!entries) return;
+            for (const item of entries) {
+              try {
+                if (window.localStorage.getItem(item.name) === null) {
+                  window.localStorage.setItem(item.name, item.value);
+                }
+              } catch {
+                // Ignore storage errors on opaque origins.
+              }
+            }
+          }, map),
+        );
+      }
+    }
+  }
+
+  private async createManagedPage(deadline: Deadline): Promise<Page> {
     this.assertOpen();
-    const existing = this.pages[this.activeIndex];
-    if (existing && !existing.isClosed()) return existing;
     const { page, release } = await this.connection.acquire(deadline);
+    await this.applyInitialStorageState(page, deadline);
     const guard = async (route: Route) => {
       try {
         const target = validateUrl(route.request().url(), this.allowPrivate);
@@ -194,11 +416,38 @@ export class BrowseSession {
       }
     };
     await deadline.run(() => page.route("**/*", guard));
+    this.attachTelemetry(page);
+    this.refsByPage.set(page, new Map());
+    this.statusByPage.set(page, null);
     this.pages.push(page);
     this.releases.set(page, release);
     this.guards.set(page, guard);
     this.activeIndex = this.pages.length - 1;
     return page;
+  }
+
+  private async releaseManagedPage(page: Page) {
+    this.telemetryByPage.get(page)?.detach();
+    this.telemetryByPage.delete(page);
+    this.refsByPage.delete(page);
+    this.statusByPage.delete(page);
+    const guard = this.guards.get(page);
+    if (guard) {
+      this.guards.delete(page);
+      await page.unroute("**/*", guard).catch(() => {});
+    }
+    const release = this.releases.get(page);
+    if (release) {
+      this.releases.delete(page);
+      await release().catch(() => {});
+    }
+  }
+
+  private async ensurePage(deadline: Deadline): Promise<Page> {
+    this.assertOpen();
+    const existing = this.pages[this.activeIndex];
+    if (existing && !existing.isClosed()) return existing;
+    return this.createManagedPage(deadline);
   }
 
   private activePage(): Page {
@@ -210,6 +459,15 @@ export class BrowseSession {
         "No page open. Call open(url) first.",
       );
     return page;
+  }
+
+  private pageRefs(page: Page) {
+    let map = this.refsByPage.get(page);
+    if (!map) {
+      map = new Map();
+      this.refsByPage.set(page, map);
+    }
+    return map;
   }
 
   get url(): string | null {
@@ -226,25 +484,121 @@ export class BrowseSession {
     };
   }
 
-  async open(
+  private async navigatePage(
+    page: Page,
     input: string,
-    options: { timeoutMs?: number } = {},
+    deadline: Deadline,
   ): Promise<BrowseOpenResult> {
-    const deadline = this.budget(options.timeoutMs);
     const url = validateUrl(input, this.allowPrivate);
     await resolveTarget(url, this.allowPrivate, deadline);
-    const page = await this.ensurePage(deadline);
     const response = await deadline.run(() =>
       page.goto(url.href, {
         timeout: deadline.timeout(),
         waitUntil: "load",
       }),
     );
-    this.currentStatus = response?.status() ?? null;
+    const status = response?.status() ?? null;
+    this.statusByPage.set(page, status);
     validateUrl(page.url(), this.allowPrivate);
-    this.refs.clear();
+    this.pageRefs(page).clear();
     const title = await deadline.run(() => page.title());
-    return { url: page.url(), title, status: this.currentStatus };
+    return { url: page.url(), title, status };
+  }
+
+  async open(
+    input: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<BrowseOpenResult> {
+    const deadline = this.budget(options.timeoutMs);
+    const page = await this.ensurePage(deadline);
+    return this.navigatePage(page, input, deadline);
+  }
+
+  async tabsList(): Promise<{ activeIndex: number; tabs: BrowseTabInfo[] }> {
+    this.assertOpen();
+    const tabs: BrowseTabInfo[] = [];
+    for (let i = 0; i < this.pages.length; i++) {
+      const page = this.pages[i];
+      if (page.isClosed()) continue;
+      const title = await page.title().catch(() => "");
+      tabs.push({
+        index: i,
+        url: page.url(),
+        title,
+        active: i === this.activeIndex,
+      });
+    }
+    return { activeIndex: this.activeIndex, tabs };
+  }
+
+  async tabsNew(
+    url?: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<{
+    index: number;
+    url: string;
+    title: string;
+    status: number | null;
+  }> {
+    const deadline = this.budget(options.timeoutMs);
+    const page = await this.createManagedPage(deadline);
+    if (url) {
+      const nav = await this.navigatePage(page, url, deadline);
+      return { index: this.activeIndex, ...nav };
+    }
+    return {
+      index: this.activeIndex,
+      url: page.url(),
+      title: "",
+      status: null,
+    };
+  }
+
+  async tabsSwitch(index: number) {
+    this.assertOpen();
+    if (!Number.isInteger(index) || index < 0 || index >= this.pages.length) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        `Tab index ${index} out of range (0..${Math.max(0, this.pages.length - 1)})`,
+      );
+    }
+    const page = this.pages[index];
+    if (page.isClosed())
+      throw new ObxError("INVALID_OPTION", `Tab ${index} is already closed`);
+    this.activeIndex = index;
+    const title = await page.title().catch(() => "");
+    return { index, url: page.url(), title };
+  }
+
+  async tabsClose(index?: number) {
+    this.assertOpen();
+    if (!this.pages.length)
+      throw new ObxError("NO_ACTIVE_PAGE", "No tabs open");
+    const targetIdx = index ?? this.activeIndex;
+    if (
+      !Number.isInteger(targetIdx) ||
+      targetIdx < 0 ||
+      targetIdx >= this.pages.length
+    ) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        `Tab index ${targetIdx} out of range (0..${this.pages.length - 1})`,
+      );
+    }
+    const [removed] = this.pages.splice(targetIdx, 1);
+    await this.releaseManagedPage(removed);
+    if (!this.pages.length) {
+      await this.createManagedPage(this.budget());
+    } else if (this.activeIndex >= this.pages.length) {
+      this.activeIndex = this.pages.length - 1;
+    } else if (targetIdx < this.activeIndex) {
+      this.activeIndex--;
+    }
+    return {
+      closedIndex: targetIdx,
+      activeIndex: this.activeIndex,
+      remaining: this.pages.length,
+    };
   }
 
   async snapshot(
@@ -291,7 +645,7 @@ export class BrowseSession {
       );
     }
 
-    this.refs = nextRefs;
+    this.refsByPage.set(page, nextRefs);
 
     let tree: string;
     if (options.interactiveOnly) {
@@ -329,7 +683,7 @@ export class BrowseSession {
   }
 
   private resolveRef(page: Page, target: string) {
-    const entry = this.refs.get(target);
+    const entry = this.pageRefs(page).get(target);
     if (!entry)
       throw new ObxError(
         "STALE_TARGET",
@@ -356,10 +710,50 @@ export class BrowseSession {
     const page = this.activePage();
     if (/^@e\d+$/.test(target)) {
       const { entry, locator } = this.resolveRef(page, target);
+      const canHeal =
+        options.heal !== false && (kind === "click" || kind === "fill");
+      const urlObj = canHeal ? URL.parse(page.url()) : null;
+      const hintKey =
+        canHeal && urlObj && /^https?:$/.test(urlObj.protocol)
+          ? {
+              origin: urlObj.origin,
+              routeKey: urlObj.pathname + urlObj.search,
+              actionKind: JSON.stringify([
+                kind,
+                "ref",
+                entry.role,
+                entry.name,
+                entry.nth,
+                entry.scope ?? "",
+              ]),
+              identityKey: this.identityKey,
+            }
+          : undefined;
       await deadline.run(async () => {
         const opts = { timeout: deadline.timeout() };
-        const handle = await locator.elementHandle(opts);
+        let activeLocator = locator;
+        let usedHint = false;
+        if (hintKey && !(await locator.count())) {
+          const hint = lookupHint(this.state, hintKey);
+          if (hint && /^[a-z][a-z0-9-]*$/.test(hint.tag)) {
+            const candidates = page.locator(hint.tag);
+            const rows = await candidates.evaluateAll(attributes);
+            const indices = rows.flatMap((row, i) =>
+              matches(hint, fingerprint(row)) ? [i] : [],
+            );
+            if (indices.length === 1) {
+              activeLocator = candidates.nth(indices[0]);
+              usedHint = true;
+            }
+          }
+        }
+        const handle = await activeLocator.elementHandle(opts);
+        let fp: ReturnType<typeof fingerprint> | undefined;
         try {
+          if (hintKey) {
+            const [row] = await handle.evaluate(attributes);
+            fp = fingerprint(row);
+          }
           checkEpoch(page, entry.epoch);
           switch (kind) {
             case "click":
@@ -378,6 +772,7 @@ export class BrowseSession {
               await handle.selectOption(payload.value ?? "", opts);
               break;
           }
+          if (hintKey && fp && !usedHint) saveHint(this.state, hintKey, fp);
         } finally {
           await handle.dispose().catch(() => {});
         }
@@ -385,7 +780,7 @@ export class BrowseSession {
     } else {
       assertMainFrame({ scope: target });
       const context =
-        options.heal !== false && this.identityKey
+        options.heal !== false && (kind === "click" || kind === "fill")
           ? { state: this.state, identityKey: this.identityKey }
           : undefined;
       const action =
@@ -548,7 +943,7 @@ export class BrowseSession {
           ...doc,
           mode: "browser",
           finalUrl: doc.url,
-          status: this.currentStatus,
+          status: this.statusByPage.get(page) ?? null,
           contentType: "text/html",
           transportBytes: null,
           documentBytes: doc.bytes,
@@ -564,6 +959,117 @@ export class BrowseSession {
         },
       ),
     );
+  }
+
+  async recon(options: { limit?: number } = {}): Promise<BrowseReconResult> {
+    const page = this.activePage();
+    const limit = options.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TELEMETRY) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        `limit must be an integer between 1 and ${MAX_TELEMETRY}`,
+      );
+    }
+    const telemetry = this.telemetryByPage.get(page);
+    const requests = (telemetry?.requests ?? []).slice(-limit);
+    const apiEndpoints = requests.filter(isApiEndpoint);
+    const consoleLogs = (telemetry?.console ?? []).slice(-limit);
+    const errors = (telemetry?.errors ?? []).slice(-limit);
+    return {
+      url: page.url(),
+      requests,
+      apiEndpoints,
+      console: consoleLogs,
+      errors,
+    };
+  }
+
+  async shot(options: BrowseShotOptions = {}): Promise<BrowseShotResult> {
+    if (options.ref && options.selector) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Cannot combine --ref and --selector",
+      );
+    }
+    if (
+      (options.ref || options.selector) &&
+      (options.fullPage || options.pdf)
+    ) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Element capture cannot combine with --full-page or --pdf",
+      );
+    }
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const format: "png" | "pdf" = options.pdf ? "pdf" : "png";
+    const outPath =
+      options.path ||
+      join(
+        Bun.env.OBX_RUN_DIR || join(tmpdir(), "obx/runs"),
+        `${Date.now()}-shot.${format}`,
+      );
+
+    let bytes: Uint8Array;
+    if (options.pdf) {
+      bytes = new Uint8Array(
+        await deadline.run(() => page.pdf({ printBackground: true })),
+      );
+    } else if (options.ref) {
+      const { entry, locator } = this.resolveRef(page, options.ref);
+      bytes = new Uint8Array(
+        await deadline.run(async () => {
+          checkEpoch(page, entry.epoch);
+          return locator.screenshot({
+            type: "png",
+            timeout: deadline.timeout(),
+          });
+        }),
+      );
+    } else if (options.selector) {
+      assertMainFrame({ scope: options.selector });
+      bytes = new Uint8Array(
+        await deadline.run(() =>
+          page
+            .locator(options.selector!)
+            .first()
+            .screenshot({ type: "png", timeout: deadline.timeout() }),
+        ),
+      );
+    } else {
+      bytes = new Uint8Array(
+        await deadline.run(() =>
+          page.screenshot({
+            type: "png",
+            fullPage: Boolean(options.fullPage),
+            timeout: deadline.timeout(),
+          }),
+        ),
+      );
+    }
+
+    await Bun.write(outPath, bytes, { createPath: true });
+    return { path: outPath, bytes: bytes.length, format };
+  }
+
+  async stateSave(
+    path: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<BrowseStateSaveResult> {
+    if (!path.trim())
+      throw new ObxError("INVALID_OPTION", "Expected output path for state");
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const storage = await deadline.run(() => page.context().storageState());
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(storage, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    return {
+      path,
+      cookies: storage.cookies.length,
+      origins: storage.origins.length,
+    };
   }
 
   async act(
@@ -642,6 +1148,9 @@ export class BrowseSession {
             timeoutMs: step.timeoutMs,
           });
           break;
+        case "recon":
+          result = await this.recon({ limit: step.limit });
+          break;
         default:
           throw new ObxError(
             "INVALID_OPTION",
@@ -657,15 +1166,9 @@ export class BrowseSession {
     if (this.closed) return;
     this.closed = true;
     for (const page of [...this.pages]) {
-      const guard = this.guards.get(page);
-      if (guard) await page.unroute("**/*", guard).catch(() => {});
-      const release = this.releases.get(page);
-      if (release) await release().catch(() => {});
+      await this.releaseManagedPage(page);
     }
     this.pages.length = 0;
-    this.guards.clear();
-    this.releases.clear();
-    this.refs.clear();
     await this.connection.close();
     this.state.close();
   }
