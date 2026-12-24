@@ -26,6 +26,8 @@ export const common = {
 };
 export const fetchOptions = {
   js: bool,
+  http: bool,
+  "no-warmup": bool,
   full: bool,
   format: str,
   "only-main": bool,
@@ -70,6 +72,13 @@ export function parse<const T extends NonNullable<ParseArgsConfig["options"]>>(
       parsed.values["only-main"]
     )
       usage("Conflicting --full and --only-main flags");
+    if (
+      "http" in parsed.values &&
+      parsed.values.http &&
+      "js" in parsed.values &&
+      parsed.values.js
+    )
+      usage("Conflicting --http and --js flags");
     return parsed;
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "USAGE")

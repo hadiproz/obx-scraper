@@ -64,6 +64,26 @@ test("serve accepts platform and storage, receives the seed via environment, and
   expect(() => process.kill(server.pid, 0)).toThrow();
 });
 
+test("stealth defaults to the windows platform and --no-stealth omits both flags", async () => {
+  if (process.platform !== "linux") return;
+  const stealth = await startObscura({});
+  try {
+    const args = await Bun.file(`/proc/${stealth.pid}/cmdline`).text();
+    expect(args).toContain("--stealth");
+    expect(args).toContain("--platform\0windows");
+  } finally {
+    await stealth.stop();
+  }
+  const plain = await startObscura({ stealth: false });
+  try {
+    const args = await Bun.file(`/proc/${plain.pid}/cmdline`).text();
+    expect(args).not.toContain("--stealth");
+    expect(args).not.toContain("--platform");
+  } finally {
+    await plain.stop();
+  }
+}, 15000);
+
 test("concurrent and sequential pages share one CDP connection, idle cleanup waits for release", async () => {
   const pool = createConnection({ ...local, idleTimeoutMs: 75 });
   try {

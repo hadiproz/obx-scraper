@@ -99,9 +99,7 @@ export function redactUrlPII(value: string) {
   for (const [key, current] of parsed.searchParams)
     parsed.searchParams.set(
       key,
-      secretParameter.test(key)
-        ? "[REDACTED]"
-        : redactPII(current).value,
+      secretParameter.test(key) ? "[REDACTED]" : redactPII(current).value,
     );
   return redactPII(parsed.href).value;
 }

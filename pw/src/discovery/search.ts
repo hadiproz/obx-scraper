@@ -90,7 +90,10 @@ async function readBoundedText(res: Response, maxBytes: number) {
   const declared = Number(res.headers.get("content-length"));
   if (declared > maxBytes) {
     await res.body?.cancel();
-    throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+    throw new ObxError(
+      "BODY_TOO_LARGE",
+      `Search response exceeds ${maxBytes} bytes`,
+    );
   }
   if (!res.body) return "";
   const reader = res.body.getReader();
@@ -104,7 +107,10 @@ async function readBoundedText(res: Response, maxBytes: number) {
       total += value.byteLength;
       if (total > maxBytes) {
         void reader.cancel().catch(() => {});
-        throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+        throw new ObxError(
+          "BODY_TOO_LARGE",
+          `Search response exceeds ${maxBytes} bytes`,
+        );
       }
       text += decoder.decode(value, { stream: true });
     }
@@ -130,7 +136,10 @@ async function readRpc(res: Response, maxBytes: number) {
       total += value.byteLength;
       if (total > maxBytes) {
         void reader.cancel().catch(() => {});
-        throw new ObxError("BODY_TOO_LARGE", `Search response exceeds ${maxBytes} bytes`);
+        throw new ObxError(
+          "BODY_TOO_LARGE",
+          `Search response exceeds ${maxBytes} bytes`,
+        );
       }
       pending += decoder.decode(value, { stream: true });
       const events = pending.split(/\r?\n\r?\n|\r\r/);

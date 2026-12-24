@@ -78,14 +78,16 @@ function pruneDb(db: Database, now = Date.now()): PruneStats {
         )
         .run(MAX_CACHE_ENTRIES).changes;
       const tickets = db
-        .query(`DELETE FROM action_tickets
+        .query(
+          `DELETE FROM action_tickets
           WHERE started_at<=? AND NOT EXISTS (
             SELECT 1 FROM requests
             JOIN runs USING(run_id)
             WHERE runs.status='running'
               AND (action_tickets.ticket_id=requests.record_id
                 OR action_tickets.ticket_id GLOB requests.record_id || '/*')
-          )`)
+          )`,
+        )
         .run(now - TICKET_TTL_MS).changes;
       const hints = db
         .query("DELETE FROM hints WHERE verified<=?")

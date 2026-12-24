@@ -23,6 +23,9 @@ const options = {
   exclude: many,
   "entire-domain": bool,
   "only-main": bool,
+  js: bool,
+  http: bool,
+  "no-warmup": bool,
 };
 export const help = optionHelp("obx crawl <url|runId>", options);
 export async function run(args: string[]) {
@@ -50,6 +53,8 @@ export async function run(args: string[]) {
         exclude: patterns(f.exclude),
         entireDomain: f["entire-domain"],
         onlyMainContent: !!f["only-main"],
+        js: f.http ? false : f.js,
+        warmup: f["no-warmup"] ? false : undefined,
       }),
       f,
     );

@@ -14,6 +14,47 @@ export function fixtureServer() {
       const { pathname: path, searchParams } = new URL(request.url);
       hits.push({ path, headers: request.headers });
       switch (path) {
+        case "/":
+          return new Response(
+            `<!doctype html><html><head><title>Fixture home</title></head><body><main>Fixture home page with enough content for a complete warm-up visit.</main></body></html>`,
+            {
+              headers: {
+                "content-type": "text/html; charset=utf-8",
+                "set-cookie": "warmed=1; Path=/",
+              },
+            },
+          );
+        case "/warmup-protected":
+          if ((request.headers.get("cookie") ?? "").includes("warmed=1"))
+            return html(
+              "<main>Warmed content is now available after the origin visit and with enough text to pass quality checks.</main>",
+            );
+          return new Response(
+            `<!doctype html><html><head><title>Access denied</title></head><body><main>Access denied</main></body></html>`,
+            {
+              status: 403,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            },
+          );
+        case "/vercel":
+          return new Response(
+            `<!doctype html><html><head><title>Vercel Security Checkpoint</title></head><body><main>Verify you are human</main></body></html>`,
+            {
+              status: 429,
+              headers: {
+                "content-type": "text/html; charset=utf-8",
+                "x-vercel-mitigated": "challenge",
+              },
+            },
+          );
+        case "/vercel-title":
+          return new Response(
+            `<!doctype html><html><head><title>Vercel Security Checkpoint</title></head><body><main>Verify you are human</main></body></html>`,
+            {
+              status: 429,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            },
+          );
         case "/static":
           return html(
             "<p>Complete &amp; public café.</p><script>/* hidden */</script>",
@@ -45,7 +86,10 @@ export function fixtureServer() {
             : html("HTML");
         case "/cf":
         case "/cf-always":
-          if (path === "/cf" && request.headers.get("user-agent") === "opencode")
+          if (
+            path === "/cf" &&
+            request.headers.get("user-agent") === "opencode"
+          )
             return html("Honest retry");
           return new Response("blocked", {
             status: 403,

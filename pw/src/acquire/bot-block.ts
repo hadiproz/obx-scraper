@@ -5,9 +5,20 @@ export function isCloudflareChallenge(status: number, headers: Headers) {
   );
 }
 
+export function isVercelChallenge(_status: number, headers: Headers) {
+  return (headers.get("x-vercel-mitigated") ?? "")
+    .trim()
+    .toLowerCase()
+    .includes("challenge");
+}
+
+export function isVercelCheckpointHtml(html: string) {
+  return /<title[^>]*>\s*vercel security checkpoint\s*<\/title>/i.test(html);
+}
+
 export function isBotBlock(html: string) {
   const explicitChallenge =
-    /cf-chl-|cf-turnstile|__cf_chl|\/cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|px-captcha|captcha-delivery\.com|verify (?:that )?you(?:'re| are) (?:a )?human|(?:solve|complete) (?:the |this )?captcha|<title[^>]*>\s*(?:captcha|just a moment|attention required!)/i.test(
+    /cf-chl-|cf-turnstile|__cf_chl|\/cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|px-captcha|captcha-delivery\.com|verify (?:that )?you(?:'re| are) (?:a )?human|(?:solve|complete) (?:the |this )?captcha|<title[^>]*>\s*(?:captcha|just a moment|attention required!|vercel security checkpoint)/i.test(
       html,
     );
   if (explicitChallenge) return true;

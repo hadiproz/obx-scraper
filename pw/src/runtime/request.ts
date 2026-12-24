@@ -31,6 +31,8 @@ export interface ScrapeRequest
   includeMicrodata?: boolean;
   baseline?: Snapshot;
   js?: boolean;
+  warmup?: boolean;
+  warmupDelayMs?: number;
   viewport?: { width: number; height: number };
   page?: Page;
   timeoutMs?: number;

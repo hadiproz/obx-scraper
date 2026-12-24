@@ -53,11 +53,29 @@ export async function collect(
     }
     const status = job.status();
     const exit = jobExit(states, status.status === "completed");
+    const flagTimeout = flags["run-timeout"]
+      ? Number(flags["run-timeout"])
+      : undefined;
+    const timeoutMs =
+      typeof job.runTimeoutMs === "number" &&
+      Number.isFinite(job.runTimeoutMs) &&
+      job.runTimeoutMs > 0
+        ? job.runTimeoutMs
+        : flagTimeout !== undefined &&
+            Number.isFinite(flagTimeout) &&
+            flagTimeout > 0
+          ? flagTimeout
+          : undefined;
     const error = exit
       ? {
           code:
             status.status === "cancelled" ? "RUN_TIMEOUT" : "JOB_INCOMPLETE",
-          message: `Run ${job.runId} did not fully succeed`,
+          message:
+            status.status === "cancelled"
+              ? timeoutMs !== undefined
+                ? `Run ${job.runId} timed out after ${timeoutMs}ms`
+                : `Run ${job.runId} timed out`
+              : `Run ${job.runId} did not fully succeed`,
         }
       : undefined;
     if (sink) {

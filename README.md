@@ -2,7 +2,7 @@
 
 **A local-first web scraper, bulk crawler and multi-engine search toolkit for Bun.** Use `obx` in the terminal or embed `@obx/core` in a TypeScript application.
 
-Scraping, rendering, extraction and crawl state run **100% locally**. The client fetches pages over HTTP first. When a site needs JavaScript, it can start Obscura's local anti-detect browser and share it across a job. Search queries go to external indexes or your configured SearXNG instance. Reading search results uses the same local scraper.
+Scraping, rendering, extraction and crawl state run **100% locally**. Single-page `obx get` and the OpenCode `tools.obx.get` adapter default to Obscura's full stealth browser (`--stealth --platform windows`: TLS impersonation, tracker blocking, and a consistent Windows fingerprint) to minimize bot rejections; pass `--http` (CLI) or `http: true` / `js: false` (adapter) for raw HTTP-first reads. `batch`, `crawl`, and `map` stay HTTP-first for bulk throughput, with `--js` to force browser mode. When a browser visit to a deep path returns `403` or a bot-block page, obx automatically warms up the origin root once and retries with the origin as referer (disable with `--no-warmup` / `warmup: false`). Search queries go to external indexes or your configured SearXNG instance. Reading search results uses the same local scraper.
 
 The TypeScript workspaces run on the Rust-based Bun 1.4.5+ runtime. `playwright-core` 1.66.0 drives Obscura v0.2.9, a Rust browser engine. No Node.js runtime or hosted scraping service is required.
 
@@ -41,10 +41,12 @@ Setup downloads the pinned Obscura release, checks the archive against `SHA256SU
 
 ```sh
 bin/obx get https://example.org --full -o page.md
-bin/obx get https://example.org --js --format text
+bin/obx get https://example.org --http --format text
 bin/obx get https://example.org --schema '{"heading":{"selector":"h1","required":true}}' --json
 bin/obx crawl docs --json
 ```
+
+`get` defaults to full Obscura stealth (`--stealth --platform windows`); `--http` and `--js` cannot be combined. Bot-wall responses escalate HTTP reads to the browser instead of returning a raw `HTTP_ERROR`: this covers Cloudflare challenges, DataDome/PerimeterX-style interstitials, and **Vercel Security Checkpoint** pages (detected via the `x-vercel-mitigated: challenge` header, commonly `429`, and the `<title>Vercel Security Checkpoint</title>`), while vendor names mentioned in ordinary article prose do not trigger a false positive. Browser visits to non-root paths that return `403` or a bot-block page automatically retry once after visiting the origin root (with the origin as referer); `--no-warmup` disables that retry.
 
 The last command resumes the `docs` run from the table. Use the same state directory when resuming. The default database is `~/.local/state/obx/state.sqlite`. Set `XDG_STATE_HOME` to change the parent directory or `--state-path` to select a database.
 

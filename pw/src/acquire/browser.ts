@@ -13,6 +13,7 @@ import { observePage, type Observation } from "../targets/observe";
 import type { StateDatabase } from "../state/database";
 import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
+import { isBotBlock } from "./bot-block";
 
 export interface PageLease {
   shot(options: {
@@ -165,6 +166,42 @@ export async function openBrowserPage(
     );
     status = response?.status() ?? null;
     validateUrl(page.url(), allowPrivate);
+    if (
+      request.warmup !== false &&
+      url.pathname !== "/" &&
+      deadline.remainingMs() > 5000
+    ) {
+      const blocked =
+        status === 403 ||
+        isBotBlock((await capture(page, request, deadline)).rawHtml);
+      if (blocked && deadline.remainingMs() > 5000) {
+        const origin = url.origin;
+        await deadline.run(() =>
+          page.goto(`${origin}/`, {
+            timeout: deadline.timeout(),
+            waitUntil: "domcontentloaded",
+          }),
+        );
+        const requested = request.warmupDelayMs ?? 1500;
+        const delay = Number.isFinite(requested)
+          ? Math.min(
+              1500,
+              Math.max(0, requested),
+              Math.max(0, deadline.remainingMs() - 5000),
+            )
+          : 0;
+        if (delay > 0) await deadline.run(() => Bun.sleep(delay));
+        const retry = await deadline.run(() =>
+          page.goto(url.href, {
+            timeout: deadline.timeout(),
+            waitUntil: request.waitUntil ?? "load",
+            referer: `${origin}/`,
+          }),
+        );
+        status = retry?.status() ?? status;
+        validateUrl(page.url(), allowPrivate);
+      }
+    }
     for (const action of request.actions ?? []) {
       if ((await lease.act(action)).status !== "confirmed") return lease;
     }

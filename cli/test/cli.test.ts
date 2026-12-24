@@ -159,7 +159,12 @@ test("batch and crawl help list every shared option", async () => {
         "stealth",
         "no-stealth",
         "fingerprint-seed",
+        "http",
+        "no-warmup",
       ])
+        expect(result.out).toContain(`--${flag}`);
+    if (command === "crawl")
+      for (const flag of ["js", "http", "no-warmup"])
         expect(result.out).toContain(`--${flag}`);
   }
 });
@@ -176,6 +181,7 @@ test("argument errors retain actionable details and filesystem errors include pa
       ["batch", base, "--full", "--only-main"],
       "Conflicting --full and --only-main",
     ],
+    [["get", base, "--http", "--js"], "Conflicting --http and --js"],
   ] as const) {
     const result = await cli([...args, "--json"]);
     expect(result.exit).toBe(2);
@@ -206,22 +212,39 @@ test("argument errors retain actionable details and filesystem errors include pa
   const refused = await cli([
     "get",
     "http://127.0.0.1:1/",
+    "--http",
     "--allow-private-network",
     "--json",
   ]);
   expect(refused.exit).toBe(1);
   expect(JSON.parse(refused.out).error.message).toBe("Connection refused");
 });
-test("get static page, BM25 highlights and redaction", async () => {
+test("get defaults to Obscura stealth, --http opts into HTTP-first, and conflicting flags exit 2", async () => {
   const page = await json(["get", base, "--query", "orchards", "--redact-pii"]);
-  expect(page.acquisitionMode).toBe("http-html");
+  expect(page.acquisitionMode).toBe("browser");
   expect(page.highlights.count).toBe(1);
   expect(page.content).toContain("Orchards");
   expect(page.content).not.toContain("Fresh fruit");
   const full = await json(["get", base, "--redact-pii"]);
   expect(full.content).toContain("[REDACTED_EMAIL]");
   expect(JSON.stringify(full)).not.toContain("author@example.org");
-});
+  const http = await json(["get", base, "--http"]);
+  expect(http.acquisitionMode).toBe("http-html");
+  expect(http.content).toContain("Orchards");
+  const warmed = await json(["get", base, "--no-warmup"]);
+  expect(warmed.acquisitionMode).toBe("browser");
+  const help = await cli(["get", "--help"]);
+  expect(help.exit).toBe(0);
+  expect(help.out).toContain("--http");
+  expect(help.out).toContain("--no-warmup");
+  expect(help.out).toContain("--js");
+  const conflict = await cli(["get", base, "--http", "--js", "--json"]);
+  expect(conflict.exit).toBe(2);
+  expect(JSON.parse(conflict.out).error).toMatchObject({
+    code: "USAGE",
+    message: expect.stringContaining("Conflicting --http and --js"),
+  });
+}, 20000);
 test("get redacts decoded email and secret URL query values", async () => {
   const page = await json([
     "get",
@@ -365,7 +388,13 @@ test("-o follows the serializer and preserves binary get downloads", async () =>
   ).toBe("");
   expect(await Bun.file(textFile).text()).toContain("Orchards");
   const binaryFile = join(root, "download.png");
-  const binary = await json(["get", base + "/download", "-o", binaryFile]);
+  const binary = await json([
+    "get",
+    base + "/download",
+    "--http",
+    "-o",
+    binaryFile,
+  ]);
   expect(binary.acquisitionMode).toBe("http-media");
   expect(binary.content).toBeUndefined();
   expect([...(await Bun.file(binaryFile).bytes())]).toEqual([
@@ -403,7 +432,39 @@ test("batch forwards run IDs, run deadlines and forced browser options", async (
   );
   expect(timeout.runId).toBe("phase5-timeout");
   expect(timeout.status.status).toBe("cancelled");
+  const timedOut = await cli([
+    "batch",
+    base + "/b",
+    "--run-id",
+    "phase5-timeout-message",
+    "--run-timeout",
+    "25",
+    "--js",
+    "--allow-private-network",
+    "--json",
+  ]);
+  expect(timedOut.exit).toBe(1);
+  expect(JSON.parse(timedOut.out).error).toMatchObject({
+    code: "RUN_TIMEOUT",
+    message: expect.stringContaining("timed out after 25ms"),
+  });
 }, 15000);
+test("crawl and map stay HTTP-first by default but --js forces browser mode", async () => {
+  const crawl = await json([
+    "crawl",
+    base,
+    "--max-pages",
+    "1",
+    "--run-id",
+    "crawl-js",
+    "--js",
+  ]);
+  expect(crawl.items[0].acquisitionMode).toBe("browser");
+  const mapped = await json(["map", base, "--js"]);
+  expect(mapped.urls).toEqual([base + "/", base + "/a", base + "/b"]);
+  const conflict = await cli(["crawl", base, "--http", "--js", "--json"]);
+  expect(conflict.exit).toBe(2);
+}, 20000);
 test("NDJSON streams ordered batch items and crawl events with a final summary", async () => {
   for (const command of ["batch", "crawl"]) {
     const args =

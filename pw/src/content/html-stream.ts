@@ -178,7 +178,10 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
       }
       if (tag === "td" || tag === "th") {
         const row = grid.rows.at(-1);
-        const cell = (writer = new Writer(Math.max(0, grid.room), markTruncated));
+        const cell = (writer = new Writer(
+          Math.max(0, grid.room),
+          markTruncated,
+        ));
         return () => {
           writer = output;
           if (!row || grid.room <= 0) return;

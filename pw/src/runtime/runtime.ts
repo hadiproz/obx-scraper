@@ -75,8 +75,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
   }
 
   function hostKey(url: string) {
-    return validateUrl(url, config.allowPrivateNetwork).hostname
-      .toLowerCase()
+    return validateUrl(url, config.allowPrivateNetwork)
+      .hostname.toLowerCase()
       .replace(/\.$/, "");
   }
 

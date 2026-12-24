@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { StateDatabase } from "@obx/core";
 import { createObxCodeModeTools } from "../src/opencode-adapter";
 
-function assertJsonValue(value: unknown, path = "$" ): void {
+function assertJsonValue(value: unknown, path = "$"): void {
   expect(value).not.toBeUndefined();
   if (value === null || typeof value !== "object") {
     if (typeof value === "number") expect(Number.isFinite(value)).toBe(true);
@@ -118,14 +118,16 @@ test("Code Mode batch retains safe actionable transport errors", async () => {
           index: 0,
           recordId: expect.any(String),
           state: "failed",
-          errors: [{ code: "ACQUISITION_FAILED", message: "Connection refused" }],
+          errors: [
+            { code: "ACQUISITION_FAILED", message: "Connection refused" },
+          ],
         },
       ],
     });
     const get = tools.find((candidate) => candidate.name === "get")!;
     await expect(
       get.execute(
-        { url: "http://127.0.0.1:1/" },
+        { url: "http://127.0.0.1:1/", http: true },
         { sessionID: "s", messageID: "m", id: "get" },
       ),
     ).rejects.toThrow(
@@ -277,3 +279,68 @@ test("Code Mode propagates aborts through active get, map, search, and batch cal
     server.stop(true);
   }
 });
+
+test("Code Mode get defaults to full Obscura stealth while batch stays HTTP-first", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return new Response(
+        `<html><head><title>Example</title></head><body><main>${"Stealth default page content. ".repeat(12)}</main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const obx = createObxCodeModeTools({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const tools = obx.tools({ async assert() {} });
+  const context = { sessionID: "s", messageID: "m", id: "t" };
+  const get = tools.find((tool) => tool.name === "get")!;
+  const batch = tools.find((tool) => tool.name === "batch")!;
+  try {
+    const stealth = await get.execute({ url: base + "/a" }, context);
+    expect(stealth.output).toMatchObject({
+      ok: true,
+      acquisitionMode: "browser",
+    });
+    assertJsonValue(stealth.output);
+    const http = await get.execute({ url: base + "/a", http: true }, context);
+    expect(http.output).toMatchObject({
+      ok: true,
+      acquisitionMode: "http-html",
+    });
+    assertJsonValue(http.output);
+    const noJs = await get.execute({ url: base + "/a", js: false }, context);
+    expect(noJs.output).toMatchObject({
+      ok: true,
+      acquisitionMode: "http-html",
+    });
+    assertJsonValue(noJs.output);
+    await expect(
+      get.execute({ url: base + "/a", js: true, http: true }, context),
+    ).rejects.toThrow("[USAGE] Conflicting js and http");
+    const batchResult = await batch.execute(
+      { urls: [base + "/a"], runId: "adapter-http-batch" },
+      context,
+    );
+    expect(batchResult.output).toMatchObject({
+      items: [{ acquisitionMode: "http-html" }],
+    });
+    assertJsonValue(batchResult.output);
+    const warmed = await get.execute(
+      { url: base + "/a", warmup: false },
+      context,
+    );
+    expect(warmed.output).toMatchObject({
+      ok: true,
+      acquisitionMode: "browser",
+    });
+    assertJsonValue(warmed.output);
+  } finally {
+    await obx.close();
+    server.stop(true);
+  }
+}, 20000);

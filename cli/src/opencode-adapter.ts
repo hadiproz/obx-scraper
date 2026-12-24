@@ -22,7 +22,19 @@ const pageFields = {
   timeout,
   query: { ...string, description: "Optional BM25 highlight query" },
   onlyMainContent: boolean,
-  js: boolean,
+  js: {
+    ...boolean,
+    description:
+      "Force Obscura browser mode (get defaults to true; batch defaults to false)",
+  },
+  http: {
+    ...boolean,
+    description: "Opt into raw HTTP-first mode (conflicts with js)",
+  },
+  warmup: {
+    ...boolean,
+    description: "Enable origin warm-up retry on 403/bot-block (default true)",
+  },
   redactPii: boolean,
   includeTables: boolean,
   includeMicrodata: boolean,
@@ -118,22 +130,27 @@ interface PageInput {
   schema?: Schema;
   onlyMainContent?: boolean;
   js?: boolean;
+  http?: boolean;
+  warmup?: boolean;
   redactPii?: boolean;
   includeTables?: boolean;
   includeMicrodata?: boolean;
   contentSelector?: string;
 }
-function readOptions(input: PageInput) {
+function readOptions(input: PageInput, browserByDefault = false) {
   const seconds = input.timeout ?? 30;
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 120)
     throw new Error("[USAGE] timeout must be 1–120 seconds");
+  if (input.js && input.http)
+    throw new Error("[USAGE] Conflicting js and http options");
   return {
     format: input.format,
     timeoutMs: Math.round(seconds * 1000),
     query: input.query,
     schema: input.schema,
     onlyMainContent: input.onlyMainContent ?? true,
-    js: input.js,
+    js: input.js ?? (input.http ? false : browserByDefault ? true : undefined),
+    warmup: input.warmup,
     redactPII: input.redactPii,
     includeTables: input.includeTables,
     includeMicrodata: input.includeMicrodata,
@@ -143,12 +160,7 @@ function readOptions(input: PageInput) {
 }
 
 type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 function toJsonSafe(
   value: unknown,
@@ -160,23 +172,21 @@ function toJsonSafe(
     typeof value === "symbol"
   )
     return undefined;
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  )
+  if (value === null || typeof value === "string" || typeof value === "boolean")
     return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "bigint") return value.toString();
   if (value instanceof Date)
     return Number.isFinite(value.getTime()) ? value.toISOString() : null;
-  if (value instanceof ArrayBuffer)
-    return [...new Uint8Array(value)];
+  if (value instanceof ArrayBuffer) return [...new Uint8Array(value)];
   if (ArrayBuffer.isView(value)) {
     if (value instanceof DataView)
-      return [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)];
-    return Array.from(value as unknown as Iterable<unknown>, (item) =>
-      toJsonSafe(item, ancestors) ?? null,
+      return [
+        ...new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+      ];
+    return Array.from(
+      value as unknown as Iterable<unknown>,
+      (item) => toJsonSafe(item, ancestors) ?? null,
     );
   }
   if (typeof value !== "object") return String(value);
@@ -282,20 +292,25 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
     return [
       tool<PageInput & { url: string }>(
         "get",
-        "Read a URL locally with automatic browser fallback.",
+        "Read a URL locally using full Obscura stealth by default (pass http: true or js: false for raw HTTP-first).",
         { pinned: true, idempotent: true },
-        { url: { ...string, description: "HTTP(S) URL to fetch" }, ...pageFields },
+        {
+          url: { ...string, description: "HTTP(S) URL to fetch" },
+          ...pageFields,
+        },
         "url",
         pageOutput,
         async (input, context) => {
-          const opts = readOptions(input);
+          const opts = readOptions(input, true);
           const url = await allow(context, input.url);
           const instance = await runtime();
           context.signal?.throwIfAborted();
-          const result = await instance.scrape({ ...opts, url }, context.signal);
+          const result = await instance.scrape(
+            { ...opts, url },
+            context.signal,
+          );
           if (!result.ok) {
-            if (context.signal?.aborted)
-              throw new Error("Cancelled by user");
+            if (context.signal?.aborted) throw new Error("Cancelled by user");
             const error = result.errors[0];
             const code = error?.code ?? result.quality?.reason ?? "FAILED";
             const message =
@@ -351,15 +366,18 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
         async (input, context) => {
           const instance = await runtime();
           context.signal?.throwIfAborted();
-          const output = await instance.search({
-            ...input,
-            fetch: "never",
-            authorize: async (endpoint) => {
-              const target = new URL(endpoint);
-              target.search = "";
-              await allow(context, target.href);
+          const output = await instance.search(
+            {
+              ...input,
+              fetch: "never",
+              authorize: async (endpoint) => {
+                const target = new URL(endpoint);
+                target.search = "";
+                await allow(context, target.href);
+              },
             },
-          }, context.signal);
+            context.signal,
+          );
           return {
             output,
             content: output.results

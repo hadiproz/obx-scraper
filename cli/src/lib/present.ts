@@ -60,6 +60,7 @@ export interface Presentation {
   "out-dir"?: string;
   "max-chars"?: string;
   ndjson?: boolean;
+  "run-timeout"?: string;
 }
 export async function present(text: string, flags: Presentation) {
   if (flags.json) return "";

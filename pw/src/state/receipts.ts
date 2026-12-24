@@ -246,7 +246,7 @@ export class Receipts<T> {
               "UPDATE requests SET state='pending' WHERE run_id=? AND state='leased'",
             )
             .run(this.runId);
-    })
+      })
       .immediate();
     this.stateMaybePrune();
   }

@@ -79,7 +79,9 @@ export async function compileHtml(
     opts.mode === "full" || opts.onlyMainContent === false
       ? "html-stream"
       : "defuddle";
-  let markdown: string, metadata: Metadata, truncated = false;
+  let markdown: string,
+    metadata: Metadata,
+    truncated = false;
   if (gear === "html-stream") {
     let input = rawHtml;
     if (opts.contentSelector !== undefined) {

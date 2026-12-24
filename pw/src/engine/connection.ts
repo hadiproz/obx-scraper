@@ -62,7 +62,10 @@ export function createConnection(options: ConnectionOptions = {}) {
       ) {
         await browser.close().catch(() => {});
         await ownedServer.stop();
-        throw new ObxError("CONNECTION_LOST", "Browser disconnected during startup");
+        throw new ObxError(
+          "CONNECTION_LOST",
+          "Browser disconnected during startup",
+        );
       }
       return browser;
     } catch (error) {
@@ -93,8 +96,7 @@ export function createConnection(options: ConnectionOptions = {}) {
   const disconnect = () => invalidate();
 
   async function closePage(page: Page) {
-    if (ownedPages.delete(page))
-      await bounded(page.close(), 200);
+    if (ownedPages.delete(page)) await bounded(page.close(), 200);
   }
 
   async function acquire(deadline: Deadline, borrowed = options.page) {

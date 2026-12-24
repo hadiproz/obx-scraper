@@ -311,6 +311,39 @@ test("persistent challenge pages escalate once and retain failure evidence", asy
   }
 });
 
+test("browser auto-warmup retries a 403 deep path after visiting the origin", async () => {
+  const blockedRuntime = createRuntime(local);
+  try {
+    const blocked = await blockedRuntime.scrape({
+      url: site.origin + "/warmup-protected",
+      js: true,
+      warmup: false,
+      warmupDelayMs: 10,
+    });
+    expect(blocked.state).toBe("failed");
+    expect(blocked.status).toBe(403);
+  } finally {
+    await blockedRuntime.close();
+  }
+  const runtime = createRuntime(local);
+  try {
+    const warmed = await runtime.scrape({
+      url: site.origin + "/warmup-protected",
+      js: true,
+      warmupDelayMs: 10,
+    });
+    expect(warmed).toMatchObject({
+      state: "ok",
+      status: 200,
+      acquisitionMode: "browser",
+    });
+    expect(warmed.content.text).toContain("Warmed content");
+    expect(site.hits.map((hit) => hit.path)).toContain("/");
+  } finally {
+    await runtime.close();
+  }
+}, 20000);
+
 test("page leases expose post-action state and close idempotently", async () => {
   const runtime = createRuntime(local);
   try {

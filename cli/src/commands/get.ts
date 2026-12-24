@@ -86,7 +86,8 @@ export async function run(args: string[]) {
       includeTables: f.tables,
       includeMicrodata: f.microdata,
       redactPII: f["redact-pii"],
-      js: f.js,
+      js: f.js ?? !f.http,
+      warmup: f["no-warmup"] ? false : undefined,
       maxScrollSteps: number(f["max-scroll-steps"], "max-scroll-steps", 0),
       blockTrackers: f["block-trackers"],
     });

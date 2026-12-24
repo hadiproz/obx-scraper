@@ -3,6 +3,8 @@ import { acquireHttp, collectBody } from "../src/acquire/http";
 import {
   isBotBlock,
   isCloudflareChallenge,
+  isVercelChallenge,
+  isVercelCheckpointHtml,
   isThinShell,
 } from "../src/acquire/bot-block";
 import { sniffMedia, isTextual } from "../src/acquire/media";
@@ -145,12 +147,43 @@ test("one meta refresh and one honest Cloudflare retry per operation", async () 
   ).toBe(false);
 });
 
+test("Vercel Security Checkpoint header and title escalate without body false positives", async () => {
+  expect(
+    isVercelChallenge(429, new Headers({ "x-vercel-mitigated": "challenge" })),
+  ).toBe(true);
+  expect(
+    isVercelChallenge(403, new Headers({ "x-vercel-mitigated": "Challenge" })),
+  ).toBe(true);
+  expect(isVercelChallenge(429, new Headers())).toBe(false);
+  expect(
+    isVercelChallenge(200, new Headers({ "x-vercel-mitigated": "allow" })),
+  ).toBe(false);
+  expect(
+    isVercelCheckpointHtml(
+      "<html><head><title>Vercel Security Checkpoint</title></head></html>",
+    ),
+  ).toBe(true);
+  expect(
+    isBotBlock("<title>Vercel Security Checkpoint</title><p>blocked</p>"),
+  ).toBe(true);
+  expect(
+    isBotBlock(
+      "<article><p>This article mentions DataDome, Cloudflare, and the Vercel Security Checkpoint product in prose.</p></article>",
+    ),
+  ).toBe(false);
+  expect(await get("/vercel")).toEqual({
+    escalate: true,
+    reason: "vercel-challenge",
+  });
+  expect(site.hits.filter((h) => h.path === "/vercel")).toHaveLength(2);
+  expect(await get("/vercel-title")).toEqual({
+    escalate: true,
+    reason: "vercel-challenge",
+  });
+});
+
 test("bot gates and thin shells use visible text and strict boundaries", async () => {
-  for (const sample of [
-    "cf-turnstile",
-    "px-captcha",
-    "Complete this captcha",
-  ])
+  for (const sample of ["cf-turnstile", "px-captcha", "Complete this captcha"])
     expect(isBotBlock(sample)).toBe(true);
   expect(
     isBotBlock("This article explains DataDome and Cloudflare products."),

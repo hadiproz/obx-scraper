@@ -77,7 +77,9 @@ test("compiler reports when its Markdown output limit clips content", async () =
     maxMarkdownBytes: 8,
   });
   expect(complete.truncated).toBe(true);
-  expect(new TextEncoder().encode(complete.markdown).length).toBeLessThanOrEqual(8);
+  expect(
+    new TextEncoder().encode(complete.markdown).length,
+  ).toBeLessThanOrEqual(8);
 });
 
 const article = `<!doctype html><html lang="id"><head><title>Marine report</title><link rel="canonical" href="/report">

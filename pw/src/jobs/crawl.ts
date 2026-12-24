@@ -29,6 +29,8 @@ export interface CrawlRequest
       | "maxNodes"
       | "format"
       | "query"
+      | "js"
+      | "warmup"
     > {
   maxPages?: number;
   maxDepth?: number;

@@ -20,6 +20,7 @@ export function validateJobOptions(options: JobOptions) {
 }
 export interface JobHandle<T> extends AsyncIterable<T> {
   readonly runId: string;
+  readonly runTimeoutMs?: number;
   ack(recordId: string): void;
   status(): JobStatus;
   cancel(): void;
@@ -132,12 +133,7 @@ export function job<T extends { result: ScrapeResult }>(
         .process(work, signal)
         .then(({ item, discover }) => {
           if (done) return;
-          store.commit(
-            work,
-            item,
-            item.result.state,
-            discover ?? (() => {}),
-          );
+          store.commit(work, item, item.result.state, discover ?? (() => {}));
           if (!pool.ordered) ready.push(work.seq);
         })
         .catch((error) => {
@@ -190,6 +186,7 @@ export function job<T extends { result: ScrapeResult }>(
   }
   return {
     runId: store.runId,
+    runTimeoutMs: pool.runTimeoutMs,
     ack: (id) => store.ack(id),
     status: () => store.status(),
     cancel,

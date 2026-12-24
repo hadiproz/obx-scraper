@@ -18,6 +18,8 @@ export interface MapRequest extends LinkOptions {
   maxUrls?: number;
   maxSitemapDepth?: number;
   timeoutMs?: number;
+  js?: boolean;
+  warmup?: boolean;
 }
 export interface MapRuntime {
   scrape(input: ScrapeRequest, signal?: AbortSignal): Promise<ScrapeResult>;
@@ -134,12 +136,17 @@ export async function mapDomain(
 ) {
   const limit = positive(request.maxUrls ?? 5000, "maxUrls");
   const [page, urls] = await Promise.all([
-    runtime.scrape({
-      url: request.url,
-      timeoutMs: request.timeoutMs,
-      onlyMainContent: false,
-      probeMarkdownSiblings: false,
-    }, signal),
+    runtime.scrape(
+      {
+        url: request.url,
+        timeoutMs: request.timeoutMs,
+        onlyMainContent: false,
+        probeMarkdownSiblings: false,
+        js: request.js,
+        warmup: request.warmup,
+      },
+      signal,
+    ),
     runtime.sitemapUrls(request, signal),
   ]);
   if (page.state === "failed" && !urls.length) {

@@ -4,7 +4,12 @@ import {
   validateUrl,
   type HttpOptions,
 } from "./network-policy";
-import { isBotBlock, isCloudflareChallenge } from "./bot-block";
+import {
+  isBotBlock,
+  isCloudflareChallenge,
+  isVercelChallenge,
+  isVercelCheckpointHtml,
+} from "./bot-block";
 import { evaluateQuality } from "../content/quality";
 import { isTextual, sniffMedia } from "./media";
 import { inspectHtml } from "./html";
@@ -220,10 +225,12 @@ export async function acquireHttp(
     const { response, url } = hop;
     custom = hop.custom;
     const status = response.status;
-    if (isCloudflareChallenge(status, response.headers)) {
+    const vercelChallenge = isVercelChallenge(status, response.headers);
+    if (vercelChallenge || isCloudflareChallenge(status, response.headers)) {
       await response.body?.cancel();
+      const reason = vercelChallenge ? "vercel-challenge" : "cf-challenge";
       if (retried || deadline.remainingMs() < 500)
-        return { escalate: true, reason: "cf-challenge" };
+        return { escalate: true, reason };
       retried = true;
       target = url;
       continue;
@@ -252,8 +259,20 @@ export async function acquireHttp(
     if (!/html/i.test(contentType) && !htmlStart.test(body)) {
       if (!isTextual(contentType))
         throw new ObxError("UNSUPPORTED_MEDIA", "Unsupported binary response");
+      if (
+        (status === 403 || status === 429) &&
+        (isVercelCheckpointHtml(body) || isBotBlock(body))
+      )
+        return {
+          escalate: true,
+          reason: isVercelCheckpointHtml(body)
+            ? "vercel-challenge"
+            : "bot-block",
+        };
       return { ...base, mode: "http-markdown", ...markdown(body) };
     }
+    if (isVercelCheckpointHtml(body))
+      return { escalate: true, reason: "vercel-challenge" };
     if (isBotBlock(body)) return { escalate: true, reason: "bot-block" };
     const { title, text, refresh } = inspectHtml(body);
     const next = !refreshed && refreshTarget(refresh, url);

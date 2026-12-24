@@ -252,9 +252,13 @@ test("StateDatabase throttles periodic maintenance on a long-lived handle", () =
       "INSERT INTO runs VALUES ('periodic-old','crawl','{}','completed',?,?,'o',1)",
     ).run(now - 10 * 86_400_000, now - 10 * 86_400_000);
     state.maybePrune(now + 999, 1000);
-    expect(db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get()).toBeTruthy();
+    expect(
+      db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get(),
+    ).toBeTruthy();
     state.maybePrune(now + 1000, 1000);
-    expect(db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get()).toBeFalsy();
+    expect(
+      db.query("SELECT 1 FROM runs WHERE run_id='periodic-old'").get(),
+    ).toBeFalsy();
   } finally {
     state.close();
   }
