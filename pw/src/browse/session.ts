@@ -293,8 +293,20 @@ async function forceClickWithOffscreenFallback(
     if (!OFFSCREEN_CLICK_RE.test(msg)) throw forceErr;
     try {
       await target.evaluate((el) => (el as HTMLElement).click());
+      await page
+        .waitForLoadState("domcontentloaded", {
+          timeout: Math.min(4_000, deadline.timeout()),
+        })
+        .catch(() => {});
     } catch (domErr) {
-      if (navigated()) return;
+      if (navigated()) {
+        await page
+          .waitForLoadState("domcontentloaded", {
+            timeout: Math.min(4_000, deadline.timeout()),
+          })
+          .catch(() => {});
+        return;
+      }
       throw domErr;
     }
   }
@@ -1063,11 +1075,32 @@ export class BrowseSession {
   async read(options: BrowseReadOptions = {}): Promise<PageRead> {
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
-    const doc = await capture(
-      page,
-      { preserveRaw: options.format === "rawHtml" },
-      deadline,
-    );
+    let doc: Awaited<ReturnType<typeof capture>>;
+    try {
+      doc = await capture(
+        page,
+        { preserveRaw: options.format === "rawHtml" },
+        deadline,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !/execution context was destroyed|cannot find context/i.test(msg) ||
+        deadline.signal().aborted ||
+        deadline.remainingMs() <= 500
+      )
+        throw err;
+      await page
+        .waitForLoadState("domcontentloaded", {
+          timeout: Math.min(5_000, deadline.timeout()),
+        })
+        .catch(() => {});
+      doc = await capture(
+        page,
+        { preserveRaw: options.format === "rawHtml" },
+        deadline,
+      );
+    }
     validateUrl(doc.url, this.allowPrivate);
     return deadline.run(() =>
       project(
