@@ -20,7 +20,7 @@ import type { ScrapeRequest } from "../runtime/request";
 import { StateDatabase } from "../state/database";
 import { lookupHint, saveHint } from "../state/hints";
 import { attributes, fingerprint, matches } from "../targets/fingerprint";
-import { checkEpoch, observePage } from "../targets/observe";
+import { checkEpoch, epoch, observePage } from "../targets/observe";
 
 export interface BrowseSessionOptions extends EngineOptions {
   statePath?: string;
@@ -766,6 +766,8 @@ export class BrowseSession {
                   timeout: deadline.timeout(),
                 });
               } else {
+                const beforeUrl = page.url();
+                const beforeEpoch = epoch(page);
                 const strictTimeout = Math.min(
                   8_000,
                   Math.max(500, Math.floor(deadline.timeout() / 2)),
@@ -773,6 +775,9 @@ export class BrowseSession {
                 try {
                   await handle.click({ timeout: strictTimeout });
                 } catch (err) {
+                  if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch) {
+                    break;
+                  }
                   if (
                     deadline.signal().aborted ||
                     deadline.remainingMs() <= 200
@@ -783,10 +788,23 @@ export class BrowseSession {
                       timeout: Math.min(2_000, deadline.timeout()),
                     })
                     .catch(() => {});
-                  await handle.click({
-                    force: true,
-                    timeout: deadline.timeout(),
-                  });
+                  if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch) {
+                    break;
+                  }
+                  try {
+                    await handle.click({
+                      force: true,
+                      timeout: deadline.timeout(),
+                    });
+                  } catch (forceErr) {
+                    if (
+                      page.url() !== beforeUrl ||
+                      epoch(page) !== beforeEpoch
+                    ) {
+                      break;
+                    }
+                    throw forceErr;
+                  }
                 }
               }
               break;
@@ -852,9 +870,16 @@ export class BrowseSession {
                     timeoutMs: deadline.timeout(),
                   }
                 : { kind, selector: target, timeoutMs: strictClickTimeout };
+        const beforeUrl = page.url();
+        const beforeEpoch = epoch(page);
         const receipt = await executeAction(page, action, deadline, context);
         if (receipt.status !== "confirmed") {
           if (
+            kind === "click" &&
+            (page.url() !== beforeUrl || epoch(page) !== beforeEpoch)
+          ) {
+            // Navigation already succeeded even though the click protocol timed out or detached.
+          } else if (
             kind === "click" &&
             !deadline.signal().aborted &&
             deadline.remainingMs() > 200 &&
@@ -867,10 +892,18 @@ export class BrowseSession {
                   timeout: Math.min(2_000, deadline.timeout()),
                 })
                 .catch(() => {});
-              await locator.click({
-                force: true,
-                timeout: deadline.timeout(),
-              });
+              if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch)
+                return;
+              try {
+                await locator.click({
+                  force: true,
+                  timeout: deadline.timeout(),
+                });
+              } catch (forceErr) {
+                if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch)
+                  return;
+                throw forceErr;
+              }
             });
           } else {
             throw new ObxError(

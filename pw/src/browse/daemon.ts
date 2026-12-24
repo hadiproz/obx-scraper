@@ -91,6 +91,41 @@ function pidAlive(pid: number) {
   }
 }
 
+const encoder = new TextEncoder();
+
+interface WritableSocket {
+  write(data: Uint8Array): number;
+  end(): void;
+}
+
+const pendingWrites = new WeakMap<object, Uint8Array[]>();
+
+function flushSocket(socket: WritableSocket) {
+  const queue = pendingWrites.get(socket);
+  if (!queue?.length) return;
+  while (queue.length) {
+    const head = queue[0];
+    const written = socket.write(head);
+    if (written <= 0) return;
+    if (written < head.byteLength) {
+      queue[0] = head.subarray(written);
+      return;
+    }
+    queue.shift();
+  }
+}
+
+function writeSocket(socket: WritableSocket, text: string) {
+  const bytes = encoder.encode(text);
+  let queue = pendingWrites.get(socket);
+  if (!queue) {
+    queue = [];
+    pendingWrites.set(socket, queue);
+  }
+  queue.push(bytes);
+  if (queue.length === 1) flushSocket(socket);
+}
+
 function sendRpc(
   socketPath: string,
   method: string,
@@ -128,7 +163,10 @@ function sendRpc(
       socket: {
         open(socket) {
           socketRef = socket;
-          socket.write(payload);
+          writeSocket(socket, payload);
+        },
+        drain(socket) {
+          flushSocket(socket);
         },
         data(_socket, chunk) {
           buffer += Buffer.from(chunk).toString("utf8");
@@ -159,7 +197,8 @@ function sendRpc(
         error(_socket, error) {
           finish(error);
         },
-        close() {
+        close(socket) {
+          pendingWrites.delete(socket);
           if (!settled) {
             finish(
               new ObxError(
@@ -375,6 +414,9 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       open(socket) {
         buffers.set(socket, "");
       },
+      drain(socket) {
+        flushSocket(socket);
+      },
       data(socket, chunk) {
         const next =
           (buffers.get(socket) ?? "") + Buffer.from(chunk).toString("utf8");
@@ -390,7 +432,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
               id = req.id ?? "";
               const result = await dispatch(req.method, req.params ?? {});
               const response: RpcResponse = { id, ok: true, result };
-              socket.write(JSON.stringify(response) + "\n");
+              writeSocket(socket, JSON.stringify(response) + "\n");
             } catch (error) {
               const code =
                 error instanceof ObxError ? error.code : "RUNTIME_ERROR";
@@ -401,13 +443,14 @@ export async function runBrowseDaemon(config: DaemonConfig) {
                 ok: false,
                 error: { code, message },
               };
-              socket.write(JSON.stringify(response) + "\n");
+              writeSocket(socket, JSON.stringify(response) + "\n");
             }
           });
         }
       },
       close(socket) {
         buffers.delete(socket);
+        pendingWrites.delete(socket);
       },
       error() {
         // Client socket error is non-fatal for the daemon.

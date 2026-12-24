@@ -247,3 +247,64 @@ test("huge HTML falls back cleanly from Defuddle to streaming html-stream", asyn
   expect(doc.metadata.title).toBe("Huge");
   expect(doc.text.length).toBeGreaterThan(1000);
 });
+
+test("embedded __NEXT_DATA__ preserves inline links and short entity fragments within paragraphs", async () => {
+  const html = `<!doctype html><html><head><title>Inline Test</title>
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          story: {
+            body: {
+              content: [
+                {
+                  nodeType: "paragraph",
+                  content: [
+                    { nodeType: "text", value: "US President " },
+                    {
+                      nodeType: "link",
+                      content: [{ nodeType: "text", value: "Donald Trump" }],
+                    },
+                    {
+                      nodeType: "text",
+                      value:
+                        " said this week he had no immediate plans to resume tariffs, sending markets higher across Asia and Europe.",
+                    },
+                  ],
+                },
+                {
+                  nodeType: "paragraph",
+                  content: [
+                    { nodeType: "text", value: "Traders are bracing for " },
+                    {
+                      nodeType: "entity",
+                      content: [{ nodeType: "text", value: "the expiration" }],
+                    },
+                    {
+                      nodeType: "text",
+                      value:
+                        " of about $9.4 billion in options on Friday amid thin holiday liquidity and heightened volatility across venues.",
+                    },
+                  ],
+                },
+                {
+                  nodeType: "paragraph",
+                  content: [
+                    {
+                      nodeType: "text",
+                      value:
+                        "Market makers noted that order-book depth remained thin across major exchanges throughout the week, amplifying intraday swings whenever institutional desks rebalanced hedges ahead of year-end settlement windows. Analysts expect normal liquidity to return only after the New Year holiday concludes.",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    })}</script></head><body><article><p>Short teaser.</p></article></body></html>`;
+  const doc = await compileHtml(html, {
+    url: "https://example.org/inline-next",
+  });
+  expect(doc.text).toContain("US President Donald Trump said this week");
+  expect(doc.text).toContain("Traders are bracing for the expiration of about");
+});

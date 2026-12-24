@@ -560,3 +560,28 @@ test("fast capture skips SVG/script bloat while preserving __NEXT_DATA__/ld+json
     await session.close();
   }
 }, 20000);
+
+test("daemon Unix socket drains large (>512KB) RPC responses without timing out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "obx-large-rpc-"));
+  try {
+    await callSession(
+      "large-rpc",
+      "open",
+      { url: site.origin + "/app" },
+      { allowPrivateNetwork: true, sessionDir: dir, idleTimeoutSec: 30 },
+    );
+    const t0 = performance.now();
+    const res = (await callSession(
+      "large-rpc",
+      "eval",
+      { expression: "'A'.repeat(600000)" },
+      { sessionDir: dir, timeoutMs: 5000 },
+    )) as { ok: boolean; value: string };
+    expect(performance.now() - t0).toBeLessThan(5000);
+    expect(res.ok).toBe(true);
+    expect(res.value.length).toBe(600000);
+  } finally {
+    await stopAllSessions(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15000);

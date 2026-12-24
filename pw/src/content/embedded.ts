@@ -127,6 +127,33 @@ function extractFromLdJson(rawHtml: string): EmbeddedArticle | null {
   return { markdown: best, text: best, source: "ld+json" };
 }
 
+const BLOCK_NODE_TYPES = new Set([
+  "paragraph",
+  "p",
+  "heading",
+  "blockquote",
+  "listItem",
+  "list-item",
+  "li",
+]);
+
+function extractInlineText(node: unknown, depth = 0): string {
+  if (depth > 8 || node === null || node === undefined) return "";
+  if (typeof node === "string") return node;
+  if (Array.isArray(node))
+    return node.map((item) => extractInlineText(item, depth + 1)).join("");
+  if (typeof node !== "object") return "";
+  const record = node as Record<string, unknown>;
+  if (typeof record.value === "string") return record.value;
+  if (typeof record.text === "string") return record.text;
+  if (Array.isArray(record.content))
+    return extractInlineText(record.content, depth + 1);
+  if (Array.isArray(record.children))
+    return extractInlineText(record.children, depth + 1);
+  if (typeof record.content === "string") return record.content;
+  return "";
+}
+
 function collectParagraphs(
   node: unknown,
   out: string[],
@@ -151,6 +178,23 @@ function collectParagraphs(
   }
   if (typeof node !== "object") return;
   const record = node as Record<string, unknown>;
+  const nodeType =
+    typeof record.nodeType === "string"
+      ? record.nodeType
+      : typeof record.type === "string"
+        ? record.type
+        : "";
+  if (
+    BLOCK_NODE_TYPES.has(nodeType) &&
+    (Array.isArray(record.content) || Array.isArray(record.children))
+  ) {
+    const joined = extractInlineText(record.content ?? record.children);
+    const cleaned = cleanProse(joined);
+    if (isLikelyProse(cleaned)) {
+      out.push(cleaned);
+      return;
+    }
+  }
   for (const key of TEXT_KEYS) {
     const val = record[key];
     if (typeof val === "string") {
@@ -161,17 +205,7 @@ function collectParagraphs(
     }
   }
   if (Array.isArray(record.children)) {
-    const joined = record.children
-      .map((child) => {
-        if (typeof child === "string") return child;
-        if (child && typeof child === "object") {
-          const rec = child as Record<string, unknown>;
-          if (typeof rec.text === "string") return rec.text;
-          if (typeof rec.value === "string") return rec.value;
-        }
-        return "";
-      })
-      .join("");
+    const joined = extractInlineText(record.children);
     const cleaned = cleanProse(joined);
     if (isLikelyProse(cleaned)) out.push(cleaned);
     else collectParagraphs(record.children, out, depth + 1, budget);
