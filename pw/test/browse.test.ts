@@ -210,6 +210,26 @@ function browseFixture() {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (pathname === "/carousel") {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head>
+              <title>Carousel Page</title>
+              <style>
+                .track { position: relative; width: 400px; height: 80px; overflow: hidden; }
+                .slide-offscreen { position: absolute; left: 5000px; top: 0; width: 200px; height: 40px; }
+              </style>
+            </head>
+            <body>
+              <div class="track">
+                <a id="offscreen-link" class="slide-offscreen" href="/next" onclick="window.__carouselClicked = true">Offscreen Video Slide</a>
+              </div>
+            </body>
+          </html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
       return new Response("Not found", { status: 404 });
     },
   });
@@ -556,6 +576,25 @@ test("fast capture skips SVG/script bloat while preserving __NEXT_DATA__/ld+json
         )
       ).value,
     ).toBe(2);
+
+    // Off-screen horizontal carousel link succeeds via horizontal scroll / DOM .click() fallback (both default and --force).
+    await session.open(site.origin + "/carousel");
+    const cSnap = await session.snapshot({ interactiveOnly: true });
+    const slideRef = cSnap.refs.find(
+      (r) => r.name === "Offscreen Video Slide",
+    )!;
+    await session.click(slideRef.ref, { timeoutMs: 4000 });
+    await session.wait({ url: "**/next", timeout: 3000 });
+    expect(session.url).toBe(site.origin + "/next");
+
+    await session.open(site.origin + "/carousel");
+    const cSnap2 = await session.snapshot({ interactiveOnly: true });
+    const slideRef2 = cSnap2.refs.find(
+      (r) => r.name === "Offscreen Video Slide",
+    )!;
+    await session.click(slideRef2.ref, { force: true, timeoutMs: 3000 });
+    await session.wait({ url: "**/next", timeout: 3000 });
+    expect(session.url).toBe(site.origin + "/next");
   } finally {
     await session.close();
   }

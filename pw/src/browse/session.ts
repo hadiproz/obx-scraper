@@ -255,6 +255,51 @@ function isApiEndpoint(req: ReconRequest) {
   return API_PATH_RE.test(req.url);
 }
 
+const OFFSCREEN_CLICK_RE =
+  /outside of the viewport|not visible|could not be scrolled/i;
+
+async function forceClickWithOffscreenFallback(
+  page: Page,
+  target: {
+    scrollIntoViewIfNeeded(opts?: { timeout?: number }): Promise<void>;
+    click(opts?: { force?: boolean; timeout?: number }): Promise<void>;
+    evaluate<R>(fn: (el: Element) => R): Promise<R>;
+  },
+  beforeUrl: string,
+  beforeEpoch: string,
+  deadline: Deadline,
+) {
+  const navigated = () =>
+    page.url() !== beforeUrl || epoch(page) !== beforeEpoch;
+  await target
+    .evaluate((el) => {
+      el.scrollIntoView({
+        block: "center",
+        inline: "center",
+        behavior: "instant",
+      });
+    })
+    .catch(() => {});
+  if (navigated()) return;
+  await target
+    .scrollIntoViewIfNeeded({ timeout: Math.min(2_000, deadline.timeout()) })
+    .catch(() => {});
+  if (navigated()) return;
+  try {
+    await target.click({ force: true, timeout: deadline.timeout() });
+  } catch (forceErr) {
+    if (navigated()) return;
+    const msg = forceErr instanceof Error ? forceErr.message : String(forceErr);
+    if (!OFFSCREEN_CLICK_RE.test(msg)) throw forceErr;
+    try {
+      await target.evaluate((el) => (el as HTMLElement).click());
+    } catch (domErr) {
+      if (navigated()) return;
+      throw domErr;
+    }
+  }
+}
+
 export class BrowseSession {
   private readonly connection: Connection;
   private readonly state: StateDatabase;
@@ -759,15 +804,18 @@ export class BrowseSession {
           }
           checkEpoch(page, entry.epoch);
           switch (kind) {
-            case "click":
+            case "click": {
+              const beforeUrl = page.url();
+              const beforeEpoch = epoch(page);
               if (options.force) {
-                await handle.click({
-                  force: true,
-                  timeout: deadline.timeout(),
-                });
+                await forceClickWithOffscreenFallback(
+                  page,
+                  handle,
+                  beforeUrl,
+                  beforeEpoch,
+                  deadline,
+                );
               } else {
-                const beforeUrl = page.url();
-                const beforeEpoch = epoch(page);
                 const strictTimeout = Math.min(
                   8_000,
                   Math.max(500, Math.floor(deadline.timeout() / 2)),
@@ -783,31 +831,17 @@ export class BrowseSession {
                     deadline.remainingMs() <= 200
                   )
                     throw err;
-                  await handle
-                    .scrollIntoViewIfNeeded({
-                      timeout: Math.min(2_000, deadline.timeout()),
-                    })
-                    .catch(() => {});
-                  if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch) {
-                    break;
-                  }
-                  try {
-                    await handle.click({
-                      force: true,
-                      timeout: deadline.timeout(),
-                    });
-                  } catch (forceErr) {
-                    if (
-                      page.url() !== beforeUrl ||
-                      epoch(page) !== beforeEpoch
-                    ) {
-                      break;
-                    }
-                    throw forceErr;
-                  }
+                  await forceClickWithOffscreenFallback(
+                    page,
+                    handle,
+                    beforeUrl,
+                    beforeEpoch,
+                    deadline,
+                  );
                 }
               }
               break;
+            }
             case "hover":
               await handle.hover(opts);
               break;
@@ -834,14 +868,17 @@ export class BrowseSession {
           : undefined;
       if (kind === "click" && options.force) {
         const locator = page.locator(target).first();
-        await deadline.run(async () => {
-          await locator
-            .scrollIntoViewIfNeeded({
-              timeout: Math.min(2_000, deadline.timeout()),
-            })
-            .catch(() => {});
-          await locator.click({ force: true, timeout: deadline.timeout() });
-        });
+        const beforeUrl = page.url();
+        const beforeEpoch = epoch(page);
+        await deadline.run(() =>
+          forceClickWithOffscreenFallback(
+            page,
+            locator,
+            beforeUrl,
+            beforeEpoch,
+            deadline,
+          ),
+        );
       } else {
         const strictClickTimeout =
           kind === "click"
@@ -886,25 +923,15 @@ export class BrowseSession {
             (await page.locator(target).count()) > 0
           ) {
             const locator = page.locator(target).first();
-            await deadline.run(async () => {
-              await locator
-                .scrollIntoViewIfNeeded({
-                  timeout: Math.min(2_000, deadline.timeout()),
-                })
-                .catch(() => {});
-              if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch)
-                return;
-              try {
-                await locator.click({
-                  force: true,
-                  timeout: deadline.timeout(),
-                });
-              } catch (forceErr) {
-                if (page.url() !== beforeUrl || epoch(page) !== beforeEpoch)
-                  return;
-                throw forceErr;
-              }
-            });
+            await deadline.run(() =>
+              forceClickWithOffscreenFallback(
+                page,
+                locator,
+                beforeUrl,
+                beforeEpoch,
+                deadline,
+              ),
+            );
           } else {
             throw new ObxError(
               receipt.error ?? "ACTION_FAILED",
