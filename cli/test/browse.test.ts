@@ -7,7 +7,6 @@ import { stopAllSessions } from "@obx/core";
 const root = mkdtempSync(join(tmpdir(), "obx-cli-browse-"));
 const sessionDir = join(root, "sessions");
 const obxBin = resolve(import.meta.dir, "../../bin/obx");
-const obxbBin = resolve(import.meta.dir, "../../bin/obxb");
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -178,7 +177,7 @@ test("obx browse full daemon lifecycle: open -> snapshot -> click -> fill -> rea
   expect(JSON.parse(close.out).data.stopped).toBe(true);
 }, 25000);
 
-test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exit 2), and bin/obxb forwarding", async () => {
+test("obx browse act supports inline JSON, @recipe.json, stdin, and --read-only (exit 2)", async () => {
   const s = "cli-act";
   const recipePath = join(root, "recipe.json");
   writeFileSync(
@@ -207,8 +206,9 @@ test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exi
   expect(blocked.exit).toBe(2);
   expect(JSON.parse(blocked.out).error.code).toBe("READ_ONLY");
 
-  // Replay @recipe.json via bin/obxb wrapper.
-  const replayed = await runCmd(obxbBin, [
+  // Replay @recipe.json via obx browse.
+  const replayed = await runCmd(obxBin, [
+    "browse",
     "act",
     `@${recipePath}`,
     "--session",
@@ -223,8 +223,8 @@ test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exi
 
   // Stdin (-) act replay.
   const fromStdin = await runCmd(
-    obxbBin,
-    ["act", "-", "--session", s, "--json"],
+    obxBin,
+    ["browse", "act", "-", "--session", s, "--json"],
     JSON.stringify([
       { kind: "click", target: "#inc" },
       {
@@ -237,7 +237,8 @@ test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exi
   expect(JSON.parse(fromStdin.out).data.steps[1].result.value).toBe("2");
 
   // Direct mutating command with --read-only returns exit 2.
-  const directBlocked = await runCmd(obxbBin, [
+  const directBlocked = await runCmd(obxBin, [
+    "browse",
     "click",
     "#inc",
     "--session",
@@ -248,19 +249,26 @@ test("obx browse act supports inline JSON, @recipe.json, stdin, --read-only (exi
   expect(directBlocked.exit).toBe(2);
   expect(JSON.parse(directBlocked.out).error.code).toBe("READ_ONLY");
 
-  // Close via obxb.
-  const closed = await runCmd(obxbBin, ["close", "--session", s, "--json"]);
+  // Close session.
+  const closed = await runCmd(obxBin, [
+    "browse",
+    "close",
+    "--session",
+    s,
+    "--json",
+  ]);
   expect(closed.exit).toBe(0);
   expect(JSON.parse(closed.out).data.stopped).toBe(true);
 }, 25000);
 
-test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state save/--state round-trip", async () => {
+test("obx browse Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state save/--state round-trip", async () => {
   const s1 = "cli-p2-a";
   const s2 = "cli-p2-b";
   const statePath = join(root, "cli-state.json");
   const shotPath = join(root, "cli-shot.png");
 
-  const opened = await runCmd(obxbBin, [
+  const opened = await runCmd(obxBin, [
+    "browse",
     "open",
     base + "/app",
     "--session",
@@ -271,7 +279,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(opened.exit).toBe(0);
 
   // Tabs new / list / switch / close.
-  const newTab = await runCmd(obxbBin, [
+  const newTab = await runCmd(obxBin, [
+    "browse",
     "tabs",
     "new",
     base + "/check-state",
@@ -282,7 +291,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(newTab.exit).toBe(0);
   expect(JSON.parse(newTab.out).data.index).toBe(1);
 
-  const tabList = await runCmd(obxbBin, [
+  const tabList = await runCmd(obxBin, [
+    "browse",
     "tabs",
     "list",
     "--session",
@@ -293,16 +303,35 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(JSON.parse(tabList.out).data.tabs).toHaveLength(2);
 
   expect(
-    (await runCmd(obxbBin, ["tabs", "switch", "0", "--session", s1, "--json"]))
-      .exit,
+    (
+      await runCmd(obxBin, [
+        "browse",
+        "tabs",
+        "switch",
+        "0",
+        "--session",
+        s1,
+        "--json",
+      ])
+    ).exit,
   ).toBe(0);
   expect(
-    (await runCmd(obxbBin, ["tabs", "close", "1", "--session", s1, "--json"]))
-      .exit,
+    (
+      await runCmd(obxBin, [
+        "browse",
+        "tabs",
+        "close",
+        "1",
+        "--session",
+        s1,
+        "--json",
+      ])
+    ).exit,
   ).toBe(0);
 
   // Recon.
-  const recon = await runCmd(obxbBin, [
+  const recon = await runCmd(obxBin, [
+    "browse",
     "recon",
     "--limit",
     "20",
@@ -324,7 +353,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   ).toBe(true);
 
   // Shot + conflict exit 2.
-  const shot = await runCmd(obxbBin, [
+  const shot = await runCmd(obxBin, [
+    "browse",
     "shot",
     "-o",
     shotPath,
@@ -336,7 +366,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(shot.exit).toBe(0);
   expect(await Bun.file(shotPath).exists()).toBe(true);
 
-  const badShot = await runCmd(obxbBin, [
+  const badShot = await runCmd(obxBin, [
+    "browse",
     "shot",
     "--ref",
     "@e1",
@@ -348,7 +379,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(badShot.exit).toBe(2);
 
   // State save + load into a second session via --state.
-  const saved = await runCmd(obxbBin, [
+  const saved = await runCmd(obxBin, [
+    "browse",
     "state",
     "save",
     statePath,
@@ -359,9 +391,10 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(saved.exit).toBe(0);
   expect(JSON.parse(saved.out).data.cookies).toBeGreaterThanOrEqual(1);
 
-  await runCmd(obxbBin, ["close", "--session", s1, "--json"]);
+  await runCmd(obxBin, ["browse", "close", "--session", s1, "--json"]);
 
-  const loaded = await runCmd(obxbBin, [
+  const loaded = await runCmd(obxBin, [
+    "browse",
     "open",
     base + "/check-state",
     "--state",
@@ -373,7 +406,8 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   ]);
   expect(loaded.exit).toBe(0);
 
-  const check = await runCmd(obxbBin, [
+  const check = await runCmd(obxBin, [
+    "browse",
     "eval",
     "({ cookie: document.getElementById('out').textContent, key: window.__cliKey })",
     "--session",
@@ -385,5 +419,5 @@ test("obxb Phase 2 CLI: tabs, recon, shot (including conflict exit 2), and state
   expect(val.cookie).toContain("cli_tok=xyz");
   expect(val.key).toBe("persisted");
 
-  await runCmd(obxbBin, ["close", "--session", s2, "--json"]);
+  await runCmd(obxBin, ["browse", "close", "--session", s2, "--json"]);
 }, 30000);

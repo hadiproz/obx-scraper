@@ -26,7 +26,7 @@ Setup downloads the pinned Obscura release, checks the archive against `SHA256SU
 | Command    | Example                                                          | Result                                           |
 | ---------- | ---------------------------------------------------------------- | ------------------------------------------------ |
 | `get`      | `bin/obx get https://example.org --json`                         | Main content and page metadata                   |
-| `browse`   | `bin/obxb open https://example.org && bin/obxb snapshot`         | Warm interactive Obscura session (`obx browse`)  |
+| `browse`   | `bin/obx browse open https://example.org`                        | Warm interactive Obscura session                 |
 | `crawl`    | `bin/obx crawl https://example.org --run-id docs --max-pages 30` | A resumable crawl with SQLite receipts           |
 | `search`   | `bin/obx search 'tidal marshes' --top 5 --fetch auto`            | Ranked links with local reads for short snippets |
 | `map`      | `bin/obx map example.org --limit 50 -o urls.txt`                 | URLs from links and sitemaps                     |
@@ -51,20 +51,20 @@ bin/obx crawl docs --json
 
 The last command resumes the `docs` run from the table. Use the same state directory when resuming. The default database is `~/.local/state/obx/state.sqlite`. Set `XDG_STATE_HOME` to change the parent directory or `--state-path` to select a database.
 
-### Interactive browser (`obx browse` / `obxb`)
+### Interactive browser (`obx browse`)
 
-`obx browse` (or the thin wrapper `bin/obxb`) runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs, `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).
+`obx browse` runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs, `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).
 
 ```sh
-bin/obxb open https://example.org --state auth.json
-bin/obxb snapshot --interactive
-bin/obxb click @e1 && bin/obxb read --query 'pricing' --redact-pii
-bin/obxb tabs new https://example.org/docs && bin/obxb tabs list
-bin/obxb recon --limit 50 --json
-bin/obxb shot --full-page -o page.png
-bin/obxb state save auth.json
-bin/obxb act @recipe.json --read-only --json
-bin/obxb close
+bin/obx browse open https://example.org --state auth.json
+bin/obx browse snapshot --interactive
+bin/obx browse click @e1 && bin/obx browse read --query 'pricing' --redact-pii
+bin/obx browse tabs new https://example.org/docs && bin/obx browse tabs list
+bin/obx browse recon --limit 50 --json
+bin/obx browse shot --full-page -o page.png
+bin/obx browse state save auth.json
+bin/obx browse act @recipe.json --read-only --json
+bin/obx browse close
 ```
 
 ### Search and automate
