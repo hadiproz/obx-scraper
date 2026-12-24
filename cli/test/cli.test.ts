@@ -387,6 +387,18 @@ test("-o follows the serializer and preserves binary get downloads", async () =>
     (await cli(["get", base, "--allow-private-network", "-o", textFile])).out,
   ).toBe("");
   expect(await Bun.file(textFile).text()).toContain("Orchards");
+  const binaryDefaultFile = join(root, "download-default.png");
+  const binaryDefault = await json([
+    "get",
+    base + "/download",
+    "-o",
+    binaryDefaultFile,
+  ]);
+  expect(binaryDefault.acquisitionMode).toBe("http-media");
+  expect(binaryDefault.content).toBeUndefined();
+  expect([...(await Bun.file(binaryDefaultFile).bytes())]).toEqual([
+    137, 80, 78, 71, 13, 10, 26, 10,
+  ]);
   const binaryFile = join(root, "download.png");
   const binary = await json([
     "get",
@@ -400,6 +412,9 @@ test("-o follows the serializer and preserves binary get downloads", async () =>
   expect([...(await Bun.file(binaryFile).bytes())]).toEqual([
     137, 80, 78, 71, 13, 10, 26, 10,
   ]);
+  const unusedState = join(root, "unused-state.sqlite");
+  await json(["get", base, "--state-path", unusedState]);
+  expect(await Bun.file(unusedState).exists()).toBe(false);
 });
 test("batch forwards run IDs, run deadlines and forced browser options", async () => {
   const batch = await json([
@@ -790,4 +805,22 @@ test("identity add, list and rm never echo proxy credentials", async () => {
   expect((await json(["identity", "list"])).output).toContain(name);
   await json(["identity", "rm", name]);
   expect((await json(["identity", "list"])).output).not.toContain(name);
+});
+test("collect reports JOB_CANCELLED instead of RUN_TIMEOUT on manual cancel", async () => {
+  const runtime = createRuntime({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    const job = runtime.batch([base + "/a"], { runTimeoutMs: 60_000 });
+    job.cancel();
+    const result = await collect(job, { json: true, "run-timeout": "60000" });
+    expect(result.exit).toBe(1);
+    expect(result.error).toEqual({
+      code: "JOB_CANCELLED",
+      message: `Run ${job.runId} was cancelled`,
+    });
+  } finally {
+    await runtime.close();
+  }
 });

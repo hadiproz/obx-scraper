@@ -344,6 +344,148 @@ test("browser auto-warmup retries a 403 deep path after visiting the origin", as
   }
 }, 20000);
 
+test("browser warmup uses post-redirect origin, isolates warmup failures, respects explicit delay, and avoids double capture", async () => {
+  const targetHits: { path: string; referer: string | null }[] = [];
+  const targetServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      targetHits.push({
+        path: pathname,
+        referer: request.headers.get("referer"),
+      });
+      if (pathname === "/") {
+        return new Response(
+          "<!doctype html><html><head><title>Target home</title></head><body><main>Home</main></body></html>",
+          {
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "set-cookie": "target_warmed=1; Path=/",
+            },
+          },
+        );
+      }
+      if (pathname === "/deep") {
+        if ((request.headers.get("cookie") ?? "").includes("target_warmed=1")) {
+          return new Response(
+            "<!doctype html><html><head><title>Target deep</title></head><body><main>Cross-origin warmed target content with plenty of prose to pass checks.</main></body></html>",
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        return new Response(
+          "<!doctype html><html><head><title>Access denied</title></head><body><main>Blocked</main></body></html>",
+          {
+            status: 403,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          },
+        );
+      }
+      if (pathname === "/count-capture") {
+        return new Response(
+          `<!doctype html><html><head><title>Single capture</title></head><body><main>Enough content on this deep page to pass quality checks without issues.</main><script>
+            window.__walks = 0;
+            const desc = Object.getOwnPropertyDescriptor(Node.prototype, "firstChild");
+            Object.defineProperty(document, "firstChild", {
+              get() {
+                window.__walks++;
+                if (document.body) document.body.dataset.walks = String(window.__walks);
+                return desc.get.call(this);
+              }
+            });
+          </script></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      return new Response("missing", { status: 404 });
+    },
+  });
+  let redirectorHits = 0;
+  const redirector = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      redirectorHits++;
+      return new Response(null, {
+        status: 302,
+        headers: { location: `http://127.0.0.1:${targetServer.port}/deep` },
+      });
+    },
+  });
+  const brokenRoot = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/" },
+        });
+      }
+      return new Response(
+        "<!doctype html><html><head><title>Blocked page</title></head><body><main>Original inspectable 403 body</main></body></html>",
+        {
+          status: 403,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        },
+      );
+    },
+  });
+  const runtime = createRuntime(local);
+  try {
+    // 1. Cross-origin redirect warms up the post-redirect origin (not the redirector) and respects explicit warmupDelayMs > 1500.
+    const started = performance.now();
+    const redirected = await runtime.scrape({
+      url: `http://127.0.0.1:${redirector.port}/go`,
+      js: true,
+      warmupDelayMs: 1600,
+    });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(1550);
+    expect(redirected).toMatchObject({
+      state: "ok",
+      status: 200,
+      acquisitionMode: "browser",
+    });
+    expect(redirected.content.text).toContain(
+      "Cross-origin warmed target content",
+    );
+    expect(redirectorHits).toBe(1);
+    expect(targetHits.map((h) => h.path)).toEqual(["/deep", "/", "/deep"]);
+
+    // 2. Failed warmup root navigation preserves the original 403 page instead of crashing.
+    const preserved = await runtime.scrape({
+      url: `http://127.0.0.1:${brokenRoot.port}/protected`,
+      js: true,
+      warmupDelayMs: 0,
+    });
+    expect(preserved.state).toBe("failed");
+    expect(preserved.status).toBe(403);
+    expect(preserved.content.text).toContain("Original inspectable 403 body");
+
+    // 3. Normal 200 OK deep-path load runs capture() once, not twice.
+    const lease = await runtime.openPage({
+      url: `http://127.0.0.1:${targetServer.port}/count-capture`,
+      js: true,
+    });
+    try {
+      const read = await lease.read();
+      expect(read.text).toContain("Enough content on this deep page");
+      expect(read.rawHtml).toContain('data-walks="1"');
+      // A second read must run a fresh capture.
+      const readAgain = await lease.read();
+      expect(readAgain.rawHtml).toContain('data-walks="2"');
+    } finally {
+      await lease.close();
+    }
+  } finally {
+    await runtime.close();
+    targetServer.stop(true);
+    redirector.stop(true);
+    brokenRoot.stop(true);
+  }
+}, 25000);
+
 test("page leases expose post-action state and close idempotently", async () => {
   const runtime = createRuntime(local);
   try {

@@ -21,6 +21,7 @@ export function validateJobOptions(options: JobOptions) {
 export interface JobHandle<T> extends AsyncIterable<T> {
   readonly runId: string;
   readonly runTimeoutMs?: number;
+  readonly timedOut: boolean;
   ack(recordId: string): void;
   status(): JobStatus;
   cancel(): void;
@@ -103,11 +104,15 @@ export function job<T extends { result: ScrapeResult }>(
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, runtime.signal]);
   let started = false,
-    done = false;
+    done = false,
+    timedOut = false;
   const timer =
     pool.runTimeoutMs === undefined
       ? undefined
-      : setTimeout(cancel, pool.runTimeoutMs!);
+      : setTimeout(() => {
+          if (!done) timedOut = true;
+          cancel();
+        }, pool.runTimeoutMs!);
   function end(status: JobStatus["status"]) {
     if (done) return;
     done = true;
@@ -187,6 +192,9 @@ export function job<T extends { result: ScrapeResult }>(
   return {
     runId: store.runId,
     runTimeoutMs: pool.runTimeoutMs,
+    get timedOut() {
+      return timedOut;
+    },
     ack: (id) => store.ack(id),
     status: () => store.status(),
     cancel,

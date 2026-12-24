@@ -111,7 +111,18 @@ test("run timeout cancels a slow browser navigation promptly", async () => {
       // Cancellation is expected before navigation returns.
     }
     expect(job.status().status).toBe("cancelled");
+    expect(job.timedOut).toBe(true);
     expect(performance.now() - started).toBeLessThan(400);
+
+    const manual = runtime.batch([{ url: site.origin + "/slow", js: true }], {
+      runTimeoutMs: 60_000,
+    });
+    manual.cancel();
+    for await (const _item of manual) {
+      // Cancelled immediately before timeout.
+    }
+    expect(manual.status().status).toBe("cancelled");
+    expect(manual.timedOut).toBe(false);
   } finally {
     await runtime.close();
     site.close();

@@ -154,6 +154,12 @@ test("Vercel Security Checkpoint header and title escalate without body false po
   expect(
     isVercelChallenge(403, new Headers({ "x-vercel-mitigated": "Challenge" })),
   ).toBe(true);
+  expect(
+    isVercelChallenge(503, new Headers({ "x-vercel-mitigated": "challenge" })),
+  ).toBe(true);
+  expect(
+    isVercelChallenge(200, new Headers({ "x-vercel-mitigated": "challenge" })),
+  ).toBe(false);
   expect(isVercelChallenge(429, new Headers())).toBe(false);
   expect(
     isVercelChallenge(200, new Headers({ "x-vercel-mitigated": "allow" })),

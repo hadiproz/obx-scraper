@@ -14,6 +14,8 @@ import type { StateDatabase } from "../state/database";
 import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
 import { isBotBlock } from "./bot-block";
+import { acquireHttp } from "./http";
+import { isTextual, sniffMedia } from "./media";
 
 export interface PageLease {
   shot(options: {
@@ -49,6 +51,15 @@ export async function openBrowserPage(
   const owned = !request.page && !config.page;
   let closed: Promise<void> | undefined;
   let status: number | null = null;
+  let initialCapture: Awaited<ReturnType<typeof capture>> | undefined;
+  let capturedMedia:
+    | {
+        bytes: Uint8Array;
+        contentType: string;
+        finalUrl: string;
+        status: number | null;
+      }
+    | undefined;
   function check() {
     connection.assertOpen();
     if (closed) throw new ObxError("LEASE_CLOSED", "Page lease is closed");
@@ -108,6 +119,7 @@ export async function openBrowserPage(
     close: () => (closed ??= cleanup()),
     async act(action) {
       check();
+      initialCapture = undefined;
       const receipt = await executeAction(page, action, deadline, {
         state,
         identityKey: request.identityKey ?? config.identityKey,
@@ -132,11 +144,29 @@ export async function openBrowserPage(
     },
     async read() {
       check();
-      const {
-        url: finalUrl,
-        bytes,
-        ...document
-      } = await capture(page, request, deadline);
+      if (capturedMedia) {
+        const media = capturedMedia;
+        return deadline.run(() =>
+          project(
+            {
+              mode: "http-media",
+              media: media.bytes,
+              finalUrl: media.finalUrl,
+              status: media.status,
+              contentType: media.contentType,
+              transportBytes: media.bytes.length,
+              documentBytes: media.bytes.length,
+              truncated: false,
+              title: "",
+              text: "",
+            },
+            request,
+          ),
+        );
+      }
+      const doc = initialCapture ?? (await capture(page, request, deadline));
+      initialCapture = undefined;
+      const { url: finalUrl, bytes, ...document } = doc;
       validateUrl(finalUrl, allowPrivate);
       return deadline.run(() =>
         project(
@@ -165,41 +195,102 @@ export async function openBrowserPage(
       }),
     );
     status = response?.status() ?? null;
-    validateUrl(page.url(), allowPrivate);
+    const landed = validateUrl(page.url(), allowPrivate);
+    const responseContentType = response?.headers()["content-type"] ?? "";
+    const maybeMedia =
+      response?.ok() &&
+      !/html/i.test(responseContentType) &&
+      (!isTextual(responseContentType) ||
+        /^text\/plain\b/i.test(responseContentType));
+    if (maybeMedia) {
+      let mediaBytes: Uint8Array | undefined;
+      try {
+        const raw = new Uint8Array(await deadline.run(() => response!.body()));
+        if (raw.length <= (request.maxBytes ?? 5 * 1024 * 1024))
+          mediaBytes = raw;
+      } catch {
+        // Fall through to HTTP binary fallback when CDP response body is unavailable.
+      }
+      let mediaType = mediaBytes ? sniffMedia(mediaBytes) : null;
+      if (
+        !mediaType &&
+        !isTextual(responseContentType) &&
+        !config.proxy &&
+        !config.identity &&
+        !config.storageDir
+      ) {
+        const fallback = await acquireHttp(
+          landed.href,
+          {
+            ...request,
+            allowPrivateNetwork: allowPrivate,
+            probeMarkdownSiblings: false,
+          },
+          deadline,
+        );
+        if (!("escalate" in fallback) && fallback.media) {
+          mediaBytes = fallback.media;
+          mediaType = fallback.contentType;
+          status = fallback.status;
+        }
+      }
+      if (mediaType && mediaBytes) {
+        capturedMedia = {
+          bytes: mediaBytes,
+          contentType: mediaType,
+          finalUrl: landed.href,
+          status,
+        };
+      } else if (!isTextual(responseContentType)) {
+        throw new ObxError("UNSUPPORTED_MEDIA", "Unsupported binary response");
+      }
+    }
     if (
+      !capturedMedia &&
       request.warmup !== false &&
-      url.pathname !== "/" &&
+      landed.pathname !== "/" &&
       deadline.remainingMs() > 5000
     ) {
-      const blocked =
-        status === 403 ||
-        isBotBlock((await capture(page, request, deadline)).rawHtml);
+      let blocked = status === 403;
+      if (!blocked) {
+        initialCapture = await capture(page, request, deadline);
+        blocked = isBotBlock(initialCapture.rawHtml);
+      }
       if (blocked && deadline.remainingMs() > 5000) {
-        const origin = url.origin;
-        await deadline.run(() =>
-          page.goto(`${origin}/`, {
-            timeout: deadline.timeout(),
-            waitUntil: "domcontentloaded",
-          }),
-        );
-        const requested = request.warmupDelayMs ?? 1500;
-        const delay = Number.isFinite(requested)
-          ? Math.min(
-              1500,
-              Math.max(0, requested),
-              Math.max(0, deadline.remainingMs() - 5000),
-            )
-          : 0;
-        if (delay > 0) await deadline.run(() => Bun.sleep(delay));
-        const retry = await deadline.run(() =>
-          page.goto(url.href, {
-            timeout: deadline.timeout(),
-            waitUntil: request.waitUntil ?? "load",
-            referer: `${origin}/`,
-          }),
-        );
-        status = retry?.status() ?? status;
-        validateUrl(page.url(), allowPrivate);
+        const origin = landed.origin;
+        try {
+          await deadline.run(() =>
+            page.goto(`${origin}/`, {
+              timeout: deadline.timeout(),
+              waitUntil: "domcontentloaded",
+            }),
+          );
+          validateUrl(page.url(), allowPrivate);
+          const requested = request.warmupDelayMs ?? 1500;
+          const delay = Number.isFinite(requested)
+            ? Math.min(
+                Math.max(0, requested),
+                Math.max(0, deadline.remainingMs() - 5000),
+              )
+            : 0;
+          if (delay > 0) await deadline.run(() => Bun.sleep(delay));
+          const retry = await deadline.run(() =>
+            page.goto(landed.href, {
+              timeout: deadline.timeout(),
+              waitUntil: request.waitUntil ?? "load",
+              referer: `${origin}/`,
+            }),
+          );
+          validateUrl(page.url(), allowPrivate);
+          status = retry?.status() ?? null;
+          initialCapture = undefined;
+        } catch {
+          if (deadline.signal().aborted)
+            throw new ObxError(
+              "DEADLINE_EXCEEDED",
+              "Operation deadline exceeded",
+            );
+        }
       }
     }
     for (const action of request.actions ?? []) {

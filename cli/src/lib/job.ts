@@ -68,13 +68,17 @@ export async function collect(
           : undefined;
     const error = exit
       ? {
-          code:
-            status.status === "cancelled" ? "RUN_TIMEOUT" : "JOB_INCOMPLETE",
-          message:
-            status.status === "cancelled"
-              ? timeoutMs !== undefined
-                ? `Run ${job.runId} timed out after ${timeoutMs}ms`
-                : `Run ${job.runId} timed out`
+          code: job.timedOut
+            ? "RUN_TIMEOUT"
+            : status.status === "cancelled"
+              ? "JOB_CANCELLED"
+              : "JOB_INCOMPLETE",
+          message: job.timedOut
+            ? timeoutMs !== undefined
+              ? `Run ${job.runId} timed out after ${timeoutMs}ms`
+              : `Run ${job.runId} timed out`
+            : status.status === "cancelled"
+              ? `Run ${job.runId} was cancelled`
               : `Run ${job.runId} did not fully succeed`,
         }
       : undefined;

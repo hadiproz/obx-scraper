@@ -24,10 +24,10 @@ function argumentsFor(options: EngineOptions, readyFile: string) {
     "--ready-file",
     readyFile,
   ];
-  if (options.stealth !== false) {
-    args.push("--stealth");
-    args.push("--platform", options.platform ?? "windows");
-  } else if (options.platform) args.push("--platform", options.platform);
+  if (options.stealth !== false) args.push("--stealth");
+  if (options.platform) args.push("--platform", options.platform);
+  else if (options.stealth !== false && !options.identity)
+    args.push("--platform", "windows");
   if (options.identity) args.push("--identity", options.identity);
   if (options.storageDir) args.push("--storage-dir", options.storageDir);
   if (options.proxy) args.push("--proxy", options.proxy);

@@ -5,11 +5,14 @@ export function isCloudflareChallenge(status: number, headers: Headers) {
   );
 }
 
-export function isVercelChallenge(_status: number, headers: Headers) {
-  return (headers.get("x-vercel-mitigated") ?? "")
-    .trim()
-    .toLowerCase()
-    .includes("challenge");
+export function isVercelChallenge(status: number, headers: Headers) {
+  return (
+    (status === 403 || status === 429 || status === 503) &&
+    (headers.get("x-vercel-mitigated") ?? "")
+      .trim()
+      .toLowerCase()
+      .includes("challenge")
+  );
 }
 
 export function isVercelCheckpointHtml(html: string) {

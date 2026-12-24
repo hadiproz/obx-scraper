@@ -82,7 +82,34 @@ test("stealth defaults to the windows platform and --no-stealth omits both flags
   } finally {
     await plain.stop();
   }
-}, 15000);
+  const idName = `obx-test-id-${crypto.randomUUID().slice(0, 8)}`;
+  const bin = resolveBinary();
+  await Bun.$`${bin} identity add ${idName} --stealth --platform macos`.quiet();
+  try {
+    const withId = await startObscura({ identity: idName });
+    try {
+      const args = await Bun.file(`/proc/${withId.pid}/cmdline`).text();
+      expect(args).toContain("--stealth");
+      expect(args).toContain(`--identity\0${idName}`);
+      expect(args).not.toContain("--platform\0windows");
+    } finally {
+      await withId.stop();
+    }
+    const overrideId = await startObscura({
+      identity: idName,
+      platform: "linux",
+    });
+    try {
+      const args = await Bun.file(`/proc/${overrideId.pid}/cmdline`).text();
+      expect(args).toContain(`--identity\0${idName}`);
+      expect(args).toContain("--platform\0linux");
+    } finally {
+      await overrideId.stop();
+    }
+  } finally {
+    await Bun.$`${bin} identity remove ${idName}`.quiet().nothrow();
+  }
+}, 20000);
 
 test("concurrent and sequential pages share one CDP connection, idle cleanup waits for release", async () => {
   const pool = createConnection({ ...local, idleTimeoutMs: 75 });
