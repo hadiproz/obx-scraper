@@ -233,9 +233,11 @@ export async function acquireHttp(
       return {
         escalate: true,
         reason: vercelChallenge ? "vercel-challenge" : "cf-challenge",
+        status,
+        finalUrl: url.href,
       };
     }
-    if (canEscalate && [403, 429, 503].includes(status)) {
+    if (canEscalate && (status === 403 || status === 429 || status === 503)) {
       // Inspect only a bounded prefix for a more specific reason. The status
       // alone is sufficient even if the body is empty, binary or oversized.
       const reader = response.body?.getReader();
@@ -259,7 +261,9 @@ export async function acquireHttp(
           ? "vercel-challenge"
           : isBotBlock(sample)
             ? "bot-block"
-            : "http-status",
+            : (`http-${status}` as "http-403" | "http-429" | "http-503"),
+        status,
+        finalUrl: url.href,
       };
     }
     const bytes = await collectBody(response, options.maxBytes);

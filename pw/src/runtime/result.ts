@@ -63,6 +63,11 @@ export function outcome(
   source?: PageRead,
   error?: unknown,
   redactUrls = false,
+  fallback?: {
+    acquisitionMode?: AcquisitionMode;
+    status?: number | null;
+    finalUrl?: string | null;
+  },
 ): ScrapeResult {
   const errors: Issue[] = [];
   if (error instanceof ObxError)
@@ -107,9 +112,12 @@ export function outcome(
     finalUrl:
       source && redactUrls
         ? redactUrlPII(source.finalUrl)
-        : (source?.finalUrl ?? null),
-    status: source?.status ?? null,
-    acquisitionMode: source?.mode ?? null,
+        : (source?.finalUrl ??
+          (fallback?.finalUrl && redactUrls
+            ? redactUrlPII(fallback.finalUrl)
+            : (fallback?.finalUrl ?? null))),
+    status: source?.status ?? fallback?.status ?? null,
+    acquisitionMode: source?.mode ?? fallback?.acquisitionMode ?? null,
     quality: source?.quality,
     source: {
       contentType: source?.contentType ?? "",

@@ -133,6 +133,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
     const actions: ActionReceipt[] = [];
     const warnings: string[] = [];
     let deadline: Deadline | undefined;
+    let attemptedBrowser = false;
+    let escalatedMeta: { status?: number; finalUrl?: string } | undefined;
     try {
       const operation = prepare(input, signal);
       deadline = operation.deadline;
@@ -211,7 +213,9 @@ export function createRuntime(config: RuntimeConfig = {}) {
           );
         }
         warnings.push(result.reason);
+        escalatedMeta = { status: result.status, finalUrl: result.finalUrl };
       }
+      attemptedBrowser = true;
       const lease = await open(request, deadline, actions, recordId);
       try {
         return finish(
@@ -243,6 +247,13 @@ export function createRuntime(config: RuntimeConfig = {}) {
         undefined,
         failure,
         !!input.redactPII,
+        attemptedBrowser
+          ? {
+              acquisitionMode: "browser",
+              status: escalatedMeta?.status ?? null,
+              finalUrl: escalatedMeta?.finalUrl ?? null,
+            }
+          : undefined,
       );
     }
   }

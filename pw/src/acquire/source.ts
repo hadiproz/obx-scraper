@@ -28,5 +28,9 @@ export interface Escalation {
     | "vercel-challenge"
     | "bot-block"
     | "thin-shell"
-    | "http-status";
+    | "http-403"
+    | "http-429"
+    | "http-503";
+  status?: number;
+  finalUrl?: string;
 }

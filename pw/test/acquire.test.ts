@@ -135,9 +135,10 @@ test("one meta refresh and immediate Cloudflare escalation", async () => {
   expect(await get("/double")).toMatchObject({
     finalUrl: site.origin + "/refresh",
   });
-  expect(await get("/cf-always")).toEqual({
+  expect(await get("/cf-always")).toMatchObject({
     escalate: true,
     reason: "cf-challenge",
+    status: 403,
   });
   expect(site.hits.filter((h) => h.path === "/cf-always")).toHaveLength(1);
   expect(isCloudflareChallenge(403, new Headers())).toBe(false);
@@ -176,14 +177,16 @@ test("Vercel Security Checkpoint header and title escalate without body false po
       "<article><p>This article mentions DataDome, Cloudflare, and the Vercel Security Checkpoint product in prose.</p></article>",
     ),
   ).toBe(false);
-  expect(await get("/vercel")).toEqual({
+  expect(await get("/vercel")).toMatchObject({
     escalate: true,
     reason: "vercel-challenge",
+    status: 429,
   });
   expect(site.hits.filter((h) => h.path === "/vercel")).toHaveLength(1);
-  expect(await get("/vercel-title")).toEqual({
+  expect(await get("/vercel-title")).toMatchObject({
     escalate: true,
     reason: "vercel-challenge",
+    status: 429,
   });
 });
 
@@ -196,9 +199,10 @@ test("status fallback handles all body types and excludes ordinary errors", asyn
       "&type=text/html&body=<p>busy</p>",
       "&type=application/octet-stream&body=abc",
     ]) {
-      expect(await get(`/status?code=${code}${query}`)).toEqual({
+      expect(await get(`/status?code=${code}${query}`)).toMatchObject({
         escalate: true,
-        reason: "http-status",
+        reason: `http-${code}`,
+        status: code,
       });
     }
   }

@@ -107,7 +107,7 @@ test("HTTP-only overrides rendering hints and only selected errors trigger fallb
         }),
       ).toMatchObject({
         acquisitionMode: "browser",
-        warnings: ["http-status"],
+        warnings: [`http-${status}`],
       });
     }
   } finally {

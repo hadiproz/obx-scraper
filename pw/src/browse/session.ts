@@ -1225,15 +1225,58 @@ export class BrowseSession {
       throw new ObxError("INVALID_OPTION", "Expected output path for state");
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
-    const storage = await deadline.run(() => page.context().storageState());
+    const storage: StoredStorageState = await deadline.run(async () => {
+      try {
+        return await page.context().storageState();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          !/setBypassServiceWorker|Unknown Network method|not implemented/i.test(
+            msg,
+          )
+        )
+          throw err;
+        const cookies = await page.context().cookies();
+        const originMap = new Map<
+          string,
+          Array<{ name: string; value: string }>
+        >();
+        for (const p of this.pages) {
+          const parsed = URL.parse(p.url());
+          if (!parsed || !/^https?:$/.test(parsed.protocol)) continue;
+          if (originMap.has(parsed.origin)) continue;
+          try {
+            const entries = await p.evaluate(() => {
+              const items: Array<{ name: string; value: string }> = [];
+              for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k !== null)
+                  items.push({ name: k, value: localStorage.getItem(k) ?? "" });
+              }
+              return items;
+            });
+            originMap.set(parsed.origin, entries);
+          } catch {
+            // Skip inaccessible/navigating pages.
+          }
+        }
+        return {
+          cookies,
+          origins: [...originMap.entries()].map(([origin, localStorage]) => ({
+            origin,
+            localStorage,
+          })),
+        };
+      }
+    });
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     writeFileSync(path, JSON.stringify(storage, null, 2) + "\n", {
       mode: 0o600,
     });
     return {
       path,
-      cookies: storage.cookies.length,
-      origins: storage.origins.length,
+      cookies: (storage.cookies ?? []).length,
+      origins: (storage.origins ?? []).length,
     };
   }
 

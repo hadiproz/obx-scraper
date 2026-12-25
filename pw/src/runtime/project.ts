@@ -20,6 +20,20 @@ import {
 } from "../content/structured";
 import type { ScrapeRequest } from "./request";
 
+const CHALLENGE_TITLE_RE =
+  /(?:^|\b)(?:just a moment|attention required|access denied|access to this page has been denied|are you a robot|security check|vercel security checkpoint|pardon our interruption|one more step|captcha|checking your browser|request blocked)(?:\b|$)/i;
+
+function isExemptHttp200Content(
+  status: number | null,
+  title: string,
+  markdown: string,
+  text: string,
+) {
+  if (status !== 200) return false;
+  if (CHALLENGE_TITLE_RE.test(title.trim())) return false;
+  return Math.max(markdown.trim().length, text.trim().length) >= 1500;
+}
+
 export interface Projection {
   html?: string;
   json?: unknown;
@@ -74,7 +88,11 @@ export async function project(
         : format === "json"
           ? "metadata"
           : "prose";
-  const blocked = source.mode === "browser" && !!rawHtml && isBotBlock(rawHtml);
+  const rawBlocked =
+    source.mode === "browser" && !!rawHtml && isBotBlock(rawHtml);
+  const exemptChallenge =
+    rawBlocked && isExemptHttp200Content(source.status, title, markdown, text);
+  const blocked = rawBlocked && !exemptChallenge;
   const quality = evaluateQuality({
     ...source,
     stage,
