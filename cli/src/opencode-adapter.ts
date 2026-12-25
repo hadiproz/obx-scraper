@@ -24,12 +24,11 @@ const pageFields = {
   onlyMainContent: boolean,
   js: {
     ...boolean,
-    description:
-      "Force Obscura browser mode (get defaults to true; batch defaults to false)",
+    description: "Skip HTTP and use Obscura directly (conflicts with http)",
   },
   http: {
     ...boolean,
-    description: "Opt into raw HTTP-first mode (conflicts with js)",
+    description: "Use HTTP only, without browser fallback (conflicts with js)",
   },
   warmup: {
     ...boolean,
@@ -137,7 +136,7 @@ interface PageInput {
   includeMicrodata?: boolean;
   contentSelector?: string;
 }
-function readOptions(input: PageInput, browserByDefault = false) {
+function readOptions(input: PageInput) {
   const seconds = input.timeout ?? 30;
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 120)
     throw new Error("[USAGE] timeout must be 1–120 seconds");
@@ -149,7 +148,8 @@ function readOptions(input: PageInput, browserByDefault = false) {
     query: input.query,
     schema: input.schema,
     onlyMainContent: input.onlyMainContent ?? true,
-    js: input.js ?? (input.http ? false : browserByDefault ? true : undefined),
+    js: input.js ? true : undefined,
+    httpOnly: input.http ? true : undefined,
     warmup: input.warmup,
     redactPII: input.redactPii,
     includeTables: input.includeTables,
@@ -292,7 +292,7 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
     return [
       tool<PageInput & { url: string }>(
         "get",
-        "Read a URL locally using full Obscura stealth by default (pass http: true or js: false for raw HTTP-first).",
+        "Read a URL locally over HTTP first, with Obscura fallback for 403/429/503, challenges, bot blocks and thin shells.",
         { pinned: true, idempotent: true },
         {
           url: { ...string, description: "HTTP(S) URL to fetch" },
@@ -301,7 +301,7 @@ export function createObxCodeModeTools(config: RuntimeConfig = {}) {
         "url",
         pageOutput,
         async (input, context) => {
-          const opts = readOptions(input, true);
+          const opts = readOptions(input);
           const url = await allow(context, input.url);
           const instance = await runtime();
           context.signal?.throwIfAborted();

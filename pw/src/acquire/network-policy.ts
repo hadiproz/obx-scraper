@@ -67,6 +67,7 @@ export async function resolveTarget(
 }
 
 export interface HttpOptions {
+  httpOnly?: boolean;
   allowPrivateNetwork?: boolean;
   headers?: HeadersInit;
   format?: "markdown" | "text" | "html" | "rawHtml" | "json";

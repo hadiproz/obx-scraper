@@ -62,6 +62,11 @@ export function createRuntime(config: RuntimeConfig = {}) {
       maxBytes: input.maxBytes ?? config.maxBytes,
       maxNodes: input.maxNodes ?? config.maxNodes,
     };
+    if (request.js && request.httpOnly)
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Conflicting js and httpOnly options",
+      );
     if (request.maxBytes !== undefined) positive(request.maxBytes, "maxBytes");
     if (request.maxNodes !== undefined) positive(request.maxNodes, "maxNodes");
     if (
@@ -142,16 +147,17 @@ export function createRuntime(config: RuntimeConfig = {}) {
         return result;
       }
       const browserOnly =
-        request.js ||
-        request.actions?.length ||
-        request.maxScrollSteps ||
-        request.waitUntil ||
-        request.page ||
-        config.page ||
-        config.proxy ||
-        config.identity ||
-        config.storageDir ||
-        config.obeyRobots;
+        !request.httpOnly &&
+        (request.js ||
+          request.actions?.length ||
+          request.maxScrollSteps ||
+          request.waitUntil ||
+          request.page ||
+          config.page ||
+          config.proxy ||
+          config.identity ||
+          config.storageDir ||
+          config.obeyRobots);
       if (!browserOnly) {
         const needsHtml = !!(
           request.schema ||
@@ -254,6 +260,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
 
   async function openPage(input: ScrapeRequest) {
     const { request, deadline } = prepare(input);
+    if (request.httpOnly)
+      throw new ObxError("INVALID_OPTION", "openPage requires a browser");
     return open(request, deadline, []);
   }
 

@@ -79,6 +79,42 @@ test("static, invalid and oversized requests finish without spawning a browser",
   }
 });
 
+test("HTTP-only overrides rendering hints and only selected errors trigger fallback", async () => {
+  const runtime = createRuntime(local);
+  try {
+    const url = site.origin + "/status?code=403&body=busy";
+    const conflict = await runtime.scrape({ url, js: true, httpOnly: true });
+    expect(conflict.errors[0].code).toBe("INVALID_OPTION");
+    await expect(runtime.openPage({ url, httpOnly: true })).rejects.toThrow(
+      "openPage requires a browser",
+    );
+    expect(
+      await runtime.scrape({ url, httpOnly: true, waitUntil: "load" }),
+    ).toMatchObject({ status: 403, acquisitionMode: "http-markdown" });
+    for (const status of [404, 410, 500]) {
+      expect(
+        await runtime.scrape({
+          url: site.origin + `/status?code=${status}&body=missing`,
+        }),
+      ).toMatchObject({ status, acquisitionMode: "http-markdown" });
+    }
+    expect(runtime.stats().browserSpawns).toBe(0);
+    for (const status of [403, 429, 503]) {
+      expect(
+        await runtime.scrape({
+          url: site.origin + `/status?code=${status}&body=busy`,
+          warmup: false,
+        }),
+      ).toMatchObject({
+        acquisitionMode: "browser",
+        warnings: ["http-status"],
+      });
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("identity and storage scoped static requests use browser acquisition", async () => {
   const identityRuntime = createRuntime({
     ...local,

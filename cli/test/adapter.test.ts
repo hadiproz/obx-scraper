@@ -280,13 +280,21 @@ test("Code Mode propagates aborts through active get, map, search, and batch cal
   }
 });
 
-test("Code Mode get defaults to full Obscura stealth while batch stays HTTP-first", async () => {
+test("Code Mode get and batch default to HTTP and respect explicit modes", async () => {
+  const seen = new Set<string>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch() {
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (/^\/(403|429|503|404|strict)$/.test(path) && !seen.has(path)) {
+        seen.add(path);
+        return new Response("busy", {
+          status: path === "/strict" ? 403 : Number(path.slice(1)),
+        });
+      }
       return new Response(
-        `<html><head><title>Example</title></head><body><main>${"Stealth default page content. ".repeat(12)}</main></body></html>`,
+        `<html><head><title>Example</title></head><body><main>${"Static page content. ".repeat(12)}</main></body></html>`,
         { headers: { "content-type": "text/html" } },
       );
     },
@@ -301,12 +309,23 @@ test("Code Mode get defaults to full Obscura stealth while batch stays HTTP-firs
   const get = tools.find((tool) => tool.name === "get")!;
   const batch = tools.find((tool) => tool.name === "batch")!;
   try {
-    const stealth = await get.execute({ url: base + "/a" }, context);
-    expect(stealth.output).toMatchObject({
+    const page = await get.execute({ url: base + "/a" }, context);
+    expect(page.output).toMatchObject({
       ok: true,
-      acquisitionMode: "browser",
+      acquisitionMode: "http-html",
     });
-    assertJsonValue(stealth.output);
+    assertJsonValue(page.output);
+    for (const status of [403, 429, 503]) {
+      const result = await get.execute({ url: `${base}/${status}` }, context);
+      expect(result.output).toMatchObject({ acquisitionMode: "browser" });
+      assertJsonValue(result.output);
+    }
+    await expect(get.execute({ url: base + "/404" }, context)).rejects.toThrow(
+      "404",
+    );
+    await expect(
+      get.execute({ url: base + "/strict", http: true }, context),
+    ).rejects.toThrow("403");
     const http = await get.execute({ url: base + "/a", http: true }, context);
     expect(http.output).toMatchObject({
       ok: true,
@@ -331,7 +350,7 @@ test("Code Mode get defaults to full Obscura stealth while batch stays HTTP-firs
     });
     assertJsonValue(batchResult.output);
     const warmed = await get.execute(
-      { url: base + "/a", warmup: false },
+      { url: base + "/a", js: true, warmup: false },
       context,
     );
     expect(warmed.output).toMatchObject({

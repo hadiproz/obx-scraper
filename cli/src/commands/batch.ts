@@ -48,7 +48,8 @@ export async function run(args: string[]) {
     format: format(f.format),
     query: f.query,
     onlyMainContent: f.full ? false : !!f["only-main"],
-    js: f.http ? false : f.js,
+    js: f.js ? true : undefined,
+    httpOnly: f.http ? true : undefined,
     warmup: f["no-warmup"] ? false : undefined,
     redactPII: f["redact-pii"],
   };

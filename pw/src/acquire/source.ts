@@ -23,5 +23,10 @@ export interface AcquiredSource {
 
 export interface Escalation {
   escalate: true;
-  reason: "cf-challenge" | "vercel-challenge" | "bot-block" | "thin-shell";
+  reason:
+    | "cf-challenge"
+    | "vercel-challenge"
+    | "bot-block"
+    | "thin-shell"
+    | "http-status";
 }

@@ -128,19 +128,18 @@ test("Markdown sibling then index discovery, negotiation and explicit opt-out", 
   ).toMatchObject({ title: "Negotiated" });
 });
 
-test("one meta refresh and one honest Cloudflare retry per operation", async () => {
+test("one meta refresh and immediate Cloudflare escalation", async () => {
   expect(await get("/refresh")).toMatchObject({
     finalUrl: site.origin + "/static",
   });
   expect(await get("/double")).toMatchObject({
     finalUrl: site.origin + "/refresh",
   });
-  expect(await get("/cf")).toMatchObject({ text: "Honest retry" });
   expect(await get("/cf-always")).toEqual({
     escalate: true,
     reason: "cf-challenge",
   });
-  expect(site.hits.filter((h) => h.path === "/cf-always")).toHaveLength(2);
+  expect(site.hits.filter((h) => h.path === "/cf-always")).toHaveLength(1);
   expect(isCloudflareChallenge(403, new Headers())).toBe(false);
   expect(
     isCloudflareChallenge(429, new Headers({ "cf-mitigated": "challenge" })),
@@ -181,11 +180,56 @@ test("Vercel Security Checkpoint header and title escalate without body false po
     escalate: true,
     reason: "vercel-challenge",
   });
-  expect(site.hits.filter((h) => h.path === "/vercel")).toHaveLength(2);
+  expect(site.hits.filter((h) => h.path === "/vercel")).toHaveLength(1);
   expect(await get("/vercel-title")).toEqual({
     escalate: true,
     reason: "vercel-challenge",
   });
+});
+
+test("status fallback handles all body types and excludes ordinary errors", async () => {
+  for (const code of [403, 429, 503]) {
+    for (const query of [
+      "",
+      "&body=busy",
+      "&type=application/json&body={}",
+      "&type=text/html&body=<p>busy</p>",
+      "&type=application/octet-stream&body=abc",
+    ]) {
+      expect(await get(`/status?code=${code}${query}`)).toEqual({
+        escalate: true,
+        reason: "http-status",
+      });
+    }
+  }
+  for (const status of [404, 410, 500]) {
+    expect(
+      await get(
+        `/status?code=${status}&type=text/html&body=<title>Captcha</title>`,
+      ),
+    ).toMatchObject({ status, mode: "http-html" });
+  }
+});
+
+test("HTTP-only returns challenge pages, errors and shells directly", async () => {
+  for (const path of [
+    "/cf-always",
+    "/vercel",
+    "/vercel-title",
+    "/bot",
+    "/spa",
+    "/status?code=403",
+    "/status?code=429",
+    "/status?code=503",
+  ]) {
+    const before = site.hits.length;
+    const result = await acquireHttp(site.origin + path, {
+      ...local,
+      httpOnly: true,
+    });
+    expect(result).toMatchObject({ mode: expect.stringMatching(/^http-/) });
+    expect(site.hits.length).toBe(before + 1);
+  }
 });
 
 test("bot gates and thin shells use visible text and strict boundaries", async () => {

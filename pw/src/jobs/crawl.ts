@@ -30,6 +30,7 @@ export interface CrawlRequest
       | "format"
       | "query"
       | "js"
+      | "httpOnly"
       | "warmup"
     > {
   maxPages?: number;

@@ -201,8 +201,7 @@ export async function acquireHttp(
   const hit = await probe(target, options, deadline);
   if (hit) return hit;
   let custom = options.headers;
-  let retried = false,
-    refreshed = false;
+  let refreshed = false;
   const accept =
     options.format === "html" ||
     options.format === "rawHtml" ||
@@ -211,7 +210,6 @@ export async function acquireHttp(
       : MARKDOWN_ACCEPT;
   while (true) {
     const headers = new Headers(custom);
-    if (retried) headers.set("user-agent", "opencode");
     const hop = await followRedirects(
       target,
       { ...options, headers },
@@ -225,15 +223,44 @@ export async function acquireHttp(
     const { response, url } = hop;
     custom = hop.custom;
     const status = response.status;
+    const canEscalate = !options.httpOnly && ![404, 410, 500].includes(status);
     const vercelChallenge = isVercelChallenge(status, response.headers);
-    if (vercelChallenge || isCloudflareChallenge(status, response.headers)) {
+    if (
+      canEscalate &&
+      (vercelChallenge || isCloudflareChallenge(status, response.headers))
+    ) {
       await response.body?.cancel();
-      const reason = vercelChallenge ? "vercel-challenge" : "cf-challenge";
-      if (retried || deadline.remainingMs() < 500)
-        return { escalate: true, reason };
-      retried = true;
-      target = url;
-      continue;
+      return {
+        escalate: true,
+        reason: vercelChallenge ? "vercel-challenge" : "cf-challenge",
+      };
+    }
+    if (canEscalate && [403, 429, 503].includes(status)) {
+      // Inspect only a bounded prefix for a more specific reason. The status
+      // alone is sufficient even if the body is empty, binary or oversized.
+      const reader = response.body?.getReader();
+      // A slow or broken error stream must not consume the browser budget.
+      const prefix =
+        reader &&
+        (await Promise.race([
+          reader.read().then(
+            ({ value }) => value,
+            () => undefined,
+          ),
+          new Promise<undefined>((resolve) => setTimeout(resolve, 10)),
+        ]));
+      void reader?.cancel().catch(() => {});
+      const sample = decoder.decode(
+        prefix?.subarray(0, Math.min(options.maxBytes ?? 65536, 65536)),
+      );
+      return {
+        escalate: true,
+        reason: isVercelCheckpointHtml(sample)
+          ? "vercel-challenge"
+          : isBotBlock(sample)
+            ? "bot-block"
+            : "http-status",
+      };
     }
     const bytes = await collectBody(response, options.maxBytes);
     const contentType = response.headers.get("content-type") ?? "text/plain";
@@ -259,23 +286,14 @@ export async function acquireHttp(
     if (!/html/i.test(contentType) && !htmlStart.test(body)) {
       if (!isTextual(contentType))
         throw new ObxError("UNSUPPORTED_MEDIA", "Unsupported binary response");
-      if (
-        (status === 403 || status === 429) &&
-        (isVercelCheckpointHtml(body) || isBotBlock(body))
-      )
-        return {
-          escalate: true,
-          reason: isVercelCheckpointHtml(body)
-            ? "vercel-challenge"
-            : "bot-block",
-        };
       return { ...base, mode: "http-markdown", ...markdown(body) };
     }
-    if (isVercelCheckpointHtml(body))
+    if (canEscalate && isVercelCheckpointHtml(body))
       return { escalate: true, reason: "vercel-challenge" };
-    if (isBotBlock(body)) return { escalate: true, reason: "bot-block" };
+    if (canEscalate && isBotBlock(body))
+      return { escalate: true, reason: "bot-block" };
     const { title, text, refresh } = inspectHtml(body);
-    const next = !refreshed && refreshTarget(refresh, url);
+    const next = response.ok && !refreshed && refreshTarget(refresh, url);
     if (next) {
       if (next.origin !== url.origin) custom = undefined;
       refreshed = true;
@@ -294,6 +312,7 @@ export async function acquireHttp(
           body,
         );
     if (
+      canEscalate &&
       response.ok &&
       !["rawHtml", "html", "json"].includes(options.format ?? "") &&
       (quality.reason === "THIN_SHELL" ||

@@ -84,13 +84,14 @@ export function fixtureServer() {
                 headers: { "content-type": "text/x-markdown" },
               })
             : html("HTML");
-        case "/cf":
+        case "/status":
+          return new Response(searchParams.get("body"), {
+            status: Number(searchParams.get("code")),
+            headers: {
+              "content-type": searchParams.get("type") ?? "text/plain",
+            },
+          });
         case "/cf-always":
-          if (
-            path === "/cf" &&
-            request.headers.get("user-agent") === "opencode"
-          )
-            return html("Honest retry");
           return new Response("blocked", {
             status: 403,
             headers: { "cf-mitigated": "challenge" },

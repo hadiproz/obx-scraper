@@ -30,6 +30,10 @@ const server = Bun.serve({
         { headers: { "content-type": "text/html" } },
       );
     switch (pathname) {
+      case "/403":
+      case "/429":
+      case "/503":
+        return new Response("busy", { status: Number(pathname.slice(1)) });
       case "/mcp":
         return new Response(
           `data: {"method":"progress"}\n\ndata: ${JSON.stringify({ id: 1, result: { content: [{ type: "text", text: `Title: Example\nURL: ${origin}/a\nHighlights:\nSample result` }] } })}\n\n`,
@@ -219,9 +223,22 @@ test("argument errors retain actionable details and filesystem errors include pa
   expect(refused.exit).toBe(1);
   expect(JSON.parse(refused.out).error.message).toBe("Connection refused");
 });
-test("get defaults to Obscura stealth, --http opts into HTTP-first, and conflicting flags exit 2", async () => {
+test("get escalates selected HTTP errors unless restricted to HTTP", async () => {
+  for (const status of [403, 429, 503, 404]) {
+    const result = await json(["get", `${base}/${status}`], 3);
+    expect(result.acquisitionMode).toBe(
+      status === 404 ? "http-markdown" : "browser",
+    );
+  }
+  expect(await json(["get", base + "/403", "--http"], 3)).toMatchObject({
+    status: 403,
+    acquisitionMode: "http-markdown",
+  });
+}, 20000);
+
+test("get defaults to HTTP, --js forces Obscura, and conflicting flags exit 2", async () => {
   const page = await json(["get", base, "--query", "orchards", "--redact-pii"]);
-  expect(page.acquisitionMode).toBe("browser");
+  expect(page.acquisitionMode).toBe("http-html");
   expect(page.highlights.count).toBe(1);
   expect(page.content).toContain("Orchards");
   expect(page.content).not.toContain("Fresh fruit");
@@ -231,8 +248,10 @@ test("get defaults to Obscura stealth, --http opts into HTTP-first, and conflict
   const http = await json(["get", base, "--http"]);
   expect(http.acquisitionMode).toBe("http-html");
   expect(http.content).toContain("Orchards");
-  const warmed = await json(["get", base, "--no-warmup"]);
-  expect(warmed.acquisitionMode).toBe("browser");
+  const before = reads;
+  const browser = await json(["get", base, "--js", "--no-warmup"]);
+  expect(browser.acquisitionMode).toBe("browser");
+  expect(reads - before).toBe(1);
   const help = await cli(["get", "--help"]);
   expect(help.exit).toBe(0);
   expect(help.out).toContain("--http");

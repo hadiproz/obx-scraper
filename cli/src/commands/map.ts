@@ -31,7 +31,8 @@ export async function run(args: string[]) {
       maxUrls: number(f.limit, "limit"),
       include: patterns(f.include),
       exclude: patterns(f.exclude),
-      js: f.http ? false : f.js,
+      js: f.js ? true : undefined,
+      httpOnly: f.http ? true : undefined,
       warmup: f["no-warmup"] ? false : undefined,
     });
     return { data: { urls }, text: await present(urls.join("\n"), f) };

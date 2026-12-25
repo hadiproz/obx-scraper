@@ -19,6 +19,7 @@ export interface MapRequest extends LinkOptions {
   maxSitemapDepth?: number;
   timeoutMs?: number;
   js?: boolean;
+  httpOnly?: boolean;
   warmup?: boolean;
 }
 export interface MapRuntime {
@@ -143,6 +144,7 @@ export async function mapDomain(
         onlyMainContent: false,
         probeMarkdownSiblings: false,
         js: request.js,
+        httpOnly: request.httpOnly,
         warmup: request.warmup,
       },
       signal,
