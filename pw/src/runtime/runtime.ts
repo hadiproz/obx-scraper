@@ -292,6 +292,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
     state.close();
   }
   const runtime: JobRuntime = {
+    timeoutMs: config.timeoutMs,
     state,
     signal: shutdown.signal,
     execute,

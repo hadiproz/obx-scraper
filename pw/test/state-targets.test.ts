@@ -35,7 +35,7 @@ test("lazy private WAL database, durable uncertain and interrupted tickets", asy
       foreign_keys: 1,
       busy_timeout: 5000,
       cache_size: -2048,
-      user_version: 1,
+      user_version: 2,
     })) {
       expect(Object.values(state.db.query(`PRAGMA ${key}`).get()!)[0]).toBe(
         value,

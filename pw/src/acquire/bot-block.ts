@@ -1,13 +1,13 @@
 export function isCloudflareChallenge(status: number, headers: Headers) {
   return (
-    status === 403 &&
+    (status === 200 || status === 403) &&
     headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge"
   );
 }
 
 export function isVercelChallenge(status: number, headers: Headers) {
   return (
-    (status === 403 || status === 429 || status === 503) &&
+    (status === 200 || status === 403 || status === 429 || status === 503) &&
     (headers.get("x-vercel-mitigated") ?? "")
       .trim()
       .toLowerCase()
@@ -38,6 +38,19 @@ export function isBotBlock(html: string) {
       html,
     );
   return vendorChallenge || compactInterstitial;
+}
+
+const CHALLENGE_TITLE_RE =
+  /(?:^|\b)(?:just a moment|attention required|access denied|access to this page has been denied|are you a robot|security check|vercel security checkpoint|pardon our interruption|one more step|captcha|checking your browser|request blocked)(?:\b|$)/i;
+
+export function isExemptHttp200Content(
+  status: number | null,
+  title: string,
+  text: string,
+  markdown = "",
+) {
+  if (status !== 200 || CHALLENGE_TITLE_RE.test(title.trim())) return false;
+  return Math.max(markdown.trim().length, text.trim().length) >= 1500;
 }
 
 export { isThinShell } from "../content/quality";

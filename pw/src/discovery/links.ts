@@ -1,4 +1,6 @@
 import { Parser } from "htmlparser2";
+import { parseMarkdown } from "../content/compiler";
+import type { ScrapeResult } from "../runtime/result";
 
 export interface LinkOptions {
   entireDomain?: boolean;
@@ -16,6 +18,53 @@ export function normalizeUrl(value: string, base?: string) {
     return;
   url.hash = "";
   return url.href;
+}
+
+export function canonicalSeed(
+  start: string,
+  finalUrl?: string | null,
+  entireDomain = false,
+) {
+  const target = finalUrl && normalizeUrl(finalUrl);
+  if (!target) return start;
+  const from = new URL(start),
+    to = new URL(target);
+  if (from.protocol === "https:" && to.protocol !== "https:") return start;
+  if (
+    from.hostname === to.hostname ||
+    from.hostname === `www.${to.hostname}` ||
+    to.hostname === `www.${from.hostname}` ||
+    (entireDomain && to.hostname.endsWith(`.${from.hostname}`))
+  )
+    return target;
+  return start;
+}
+
+// A redirect into a subdomain must not narrow an explicit whole-domain crawl.
+export function discoveryScope(
+  seed: string,
+  canonical: string,
+  entireDomain?: boolean,
+) {
+  return entireDomain &&
+    new URL(canonical).hostname.endsWith(`.${new URL(seed).hostname}`)
+    ? seed
+    : canonical;
+}
+
+export function discoveryLinks(
+  page: ScrapeResult,
+  options: LinkOptions,
+  start: string,
+) {
+  if (page.state === "failed") return [];
+  // Reuse the projected Markdown (including GFM bare URLs) when available.
+  const { rawHtml, html: projected, markdown } = page.content;
+  const html =
+    rawHtml ?? projected ?? (markdown && parseMarkdown(markdown).html);
+  return html
+    ? extractLinks(html, page.finalUrl ?? page.requestedUrl, options, start)
+    : [];
 }
 
 export function linkFilter(start: string, options: LinkOptions = {}) {

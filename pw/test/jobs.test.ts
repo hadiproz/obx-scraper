@@ -5,6 +5,69 @@ import { fixtureServer } from "./fixture-server";
 
 const local = { allowPrivateNetwork: true, statePath: ":memory:" };
 
+test("redirected crawl retains canonical links and sitemap scope after acknowledgement, 21 batches and reopen", async () => {
+  const target = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/robots.txt")
+        return new Response(null, { status: 404 });
+      if (pathname === "/sitemap.xml")
+        return new Response("<urlset><url><loc>/mapped</loc></url></urlset>");
+      const path = pathname === "/" ? "/child" : "/grandchild";
+      return new Response(
+        `<html><body><a href='${path}'>Read the next chapter</a></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const redirect = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return Response.redirect(target.url.href);
+    },
+  });
+  const dir = `${Bun.env.TMPDIR || "/tmp"}/obx-${crypto.randomUUID()}`;
+  const config = { ...local, statePath: dir + "/state.sqlite" };
+  let runtime = createRuntime(config);
+  try {
+    const url = redirect.url.href,
+      root = target.url.href;
+    expect(await runtime.map({ url })).toEqual([
+      root,
+      root + "child",
+      root + "mapped",
+    ]);
+    const job = runtime.crawl({ url, concurrency: 1 });
+    for await (const item of job) {
+      job.ack(item.recordId);
+      break;
+    }
+    expect(job.status()).toMatchObject({ status: "cancelled", pending: 2 });
+    for (let i = 0; i < 21; i++) {
+      const batch = runtime.batch([root]);
+      for await (const item of batch) batch.ack(item.recordId);
+    }
+    await runtime.close();
+    runtime = createRuntime(config);
+    const urls = [];
+    for await (const item of runtime.resumeCrawl(job.runId))
+      urls.push(item.url);
+    expect(urls.sort()).toEqual([
+      root + "child",
+      root + "grandchild",
+      root + "mapped",
+    ]);
+  } finally {
+    await runtime.close();
+    target.stop(true);
+    redirect.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function pages() {
   let active = 0,
     peak = 0;

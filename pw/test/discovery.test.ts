@@ -1,5 +1,127 @@
 import { test, expect } from "bun:test";
 import { createRuntime, extractLinks, parseSitemap, mapDomain } from "../src";
+import { canonicalSeed, discoveryScope } from "../src/discovery/links";
+
+test("canonical scope permits upgrades and www aliases but rejects unrelated hosts and downgrades", () => {
+  const start = "http://example.org/";
+  const alias = "https://www.example.org/docs/";
+  expect(canonicalSeed(start, alias)).toBe(alias);
+  expect(discoveryScope(start, alias, true)).toBe(start);
+  const docs = "https://docs.example.org/";
+  expect(canonicalSeed(start, docs, true)).toBe(docs);
+  expect(canonicalSeed(alias, start)).toBe(alias);
+  expect(canonicalSeed(start, "https://other.example.org/")).toBe(start);
+  expect(canonicalSeed(start, "https://example.org.evil.test/")).toBe(start);
+});
+
+test("map and crawl negotiate HTML and discover scoped links from Markdown-only pages", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      if (pathname === "/robots.txt" || pathname === "/sitemap.xml")
+        return new Response(null, { status: 404 });
+      if (pathname === "/md")
+        return Response.redirect(origin + "/docs/index.md");
+      if (pathname === "/docs/index.md")
+        return new Response(
+          `# Documentation\n[One](one#part) [Skip](skip) [Outside](/other) [Offsite](https://elsewhere.test/docs/x)\n\n${origin}/docs/two.`,
+          { headers: { "content-type": "text/markdown" } },
+        );
+      if (req.headers.get("accept")?.includes("text/markdown"))
+        return new Response("# No navigation in this representation", {
+          headers: { "content-type": "text/markdown" },
+        });
+      return new Response(
+        `<html><body><a href='/docs/one'>Full documentation for this site</a></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const root = server.url.origin;
+  try {
+    for (const path of ["/", "/md"]) {
+      const request = {
+        url: root + path,
+        include: /\/docs\//,
+        exclude: /skip|index/,
+        httpOnly: true,
+      };
+      const expected =
+        path === "/"
+          ? [root + "/docs/one"]
+          : [root + "/docs/one", root + "/docs/two"];
+      expect(await runtime.map(request)).toEqual(expected);
+      const pages = [];
+      for await (const item of runtime.crawl({
+        ...request,
+        maxDepth: 1,
+        format: "markdown",
+        sitemaps: false,
+      })) {
+        if (item.depth) pages.push(item.url);
+        else
+          expect(item.result.content.payload).toBe(
+            item.result.content.markdown,
+          );
+      }
+      expect(pages.sort()).toEqual(expected);
+    }
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
+
+test("optional discovery timeouts retain page links and honor parent abort", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/robots.txt")
+        return new Response(null, { status: 404 });
+      if (pathname === "/sitemap.xml") await Bun.sleep(1000);
+      return new Response(
+        `<html><body><a href='/guide'>Read the complete guide</a></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const url = server.url.href;
+  const warnings: string[] = [];
+  try {
+    expect(
+      await runtime.map({
+        url,
+        timeoutMs: 600,
+        onWarning: (w) => warnings.push(w),
+      }),
+    ).toEqual([url, url + "guide"]);
+    expect(warnings).toHaveLength(1);
+    const pages = [];
+    for await (const item of runtime.crawl({ url, runTimeoutMs: 600 })) {
+      pages.push(item.url);
+      if (!item.depth) expect(item.result.warnings.join()).toContain("Sitemap");
+    }
+    expect(pages).toEqual([url, url + "guide"]);
+    await expect(
+      runtime.map({ url }, AbortSignal.timeout(50)),
+    ).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
 
 test("links respect the first base, normalized origin, regex filters and credentials", () => {
   const html = `<a href='one#x'>Read <b>more</b></a><base href='/docs/'><base href='/ignored/'>

@@ -1,5 +1,5 @@
 import type { AcquiredSource } from "../acquire/source";
-import { isBotBlock } from "../acquire/bot-block";
+import { isBotBlock, isExemptHttp200Content } from "../acquire/bot-block";
 import {
   compileHtml,
   parseMarkdown,
@@ -19,20 +19,6 @@ import {
   extractMicrodata,
 } from "../content/structured";
 import type { ScrapeRequest } from "./request";
-
-const CHALLENGE_TITLE_RE =
-  /(?:^|\b)(?:just a moment|attention required|access denied|access to this page has been denied|are you a robot|security check|vercel security checkpoint|pardon our interruption|one more step|captcha|checking your browser|request blocked)(?:\b|$)/i;
-
-function isExemptHttp200Content(
-  status: number | null,
-  title: string,
-  markdown: string,
-  text: string,
-) {
-  if (status !== 200) return false;
-  if (CHALLENGE_TITLE_RE.test(title.trim())) return false;
-  return Math.max(markdown.trim().length, text.trim().length) >= 1500;
-}
 
 export interface Projection {
   html?: string;
@@ -91,7 +77,7 @@ export async function project(
   const rawBlocked =
     source.mode === "browser" && !!rawHtml && isBotBlock(rawHtml);
   const exemptChallenge =
-    rawBlocked && isExemptHttp200Content(source.status, title, markdown, text);
+    rawBlocked && isExemptHttp200Content(source.status, title, text, markdown);
   const blocked = rawBlocked && !exemptChallenge;
   const quality = evaluateQuality({
     ...source,

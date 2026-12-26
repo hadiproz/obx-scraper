@@ -1,4 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
+import { gzipSync, brotliCompressSync, deflateSync } from "node:zlib";
+import { createRuntime } from "../src";
 import { acquireHttp, collectBody } from "../src/acquire/http";
 import {
   isBotBlock,
@@ -19,6 +21,124 @@ afterAll(() => {
 });
 const local = { allowPrivateNetwork: true };
 const get = (path: string) => acquireHttp(site.origin + path, local);
+
+test("complete widget and hydration pages survive HTTP without a second hit", async () => {
+  const hits = new Set<string>();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (hits.has(path)) return new Response(null, { status: 403 });
+      hits.add(path);
+      const headers = new Headers({ "content-type": "text/html" });
+      if (path.endsWith("mitigated")) headers.set(path.slice(1), "challenge");
+      const marker = path.startsWith("/heavy")
+        ? "x".repeat(700000)
+        : path === "/script"
+          ? "/cdn-cgi/challenge-platform"
+          : "cf-turnstile";
+      const title = path === "/challenge" ? "Just a moment" : "Field guide";
+      const prose =
+        path === "/thin"
+          ? "Loading"
+          : "A field guide to migrating birds. ".repeat(92);
+      return new Response(
+        `<html><head><title>${title}</title><script>${marker}</script></head><body><article><p>${prose}</p></article></body></html>`,
+        { headers },
+      );
+    },
+  });
+  const runtime = createRuntime(local);
+  try {
+    for (const path of ["/widget", "/script", "/heavy", "/heavy-http"]) {
+      const result = await runtime.scrape({
+        url: server.url.origin + path,
+        httpOnly: path === "/heavy-http",
+      });
+      expect(result).toMatchObject({
+        state: "ok",
+        acquisitionMode: "http-html",
+        status: 200,
+      });
+      expect(result.content.markdown!.length).toBeGreaterThan(3000);
+    }
+    expect(runtime.stats().browserSpawns).toBe(0);
+    for (const path of [
+      "/challenge",
+      "/thin",
+      "/cf-mitigated",
+      "/x-vercel-mitigated",
+    ]) {
+      expect(await acquireHttp(server.url.origin + path, local)).toMatchObject({
+        escalate: true,
+      });
+    }
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
+
+test("compressed bodies enforce decoded byte limits with and without Content-Length", async () => {
+  const text = "héllo ".repeat(40000);
+  const size = new TextEncoder().encode(text).length;
+  const bodies = new Map([
+    ["gzip", gzipSync(text)],
+    ["br", brotliCompressSync(text)],
+    ["deflate", deflateSync(text)],
+  ]);
+  const encodings: (string | null)[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      encodings.push(req.headers.get("accept-encoding"));
+      const { pathname, search } = new URL(req.url);
+      const encoding = pathname.slice(1);
+      const data = bodies.get(encoding) ?? gzipSync("x");
+      const body = search
+        ? new ReadableStream({
+            async start(controller) {
+              controller.enqueue(data.subarray(0, 10));
+              await Bun.sleep(2);
+              controller.enqueue(data.subarray(10));
+              controller.close();
+            },
+          })
+        : data;
+      return new Response(body, {
+        headers: {
+          "content-type": "text/plain",
+          "content-encoding": encoding === "tiny" ? "gzip" : encoding,
+        },
+      });
+    },
+  });
+  try {
+    for (const encoding of bodies.keys())
+      for (const suffix of ["", "?chunked"]) {
+        const url = server.url.origin + "/" + encoding + suffix;
+        expect(
+          await acquireHttp(url, { ...local, maxBytes: size }),
+        ).toMatchObject({ text, documentBytes: size, transportBytes: size });
+        expect(encodings.at(-1)).toBe("gzip, br, deflate");
+        await expect(
+          acquireHttp(url, { ...local, maxBytes: 90000 }),
+        ).rejects.toMatchObject({ code: "BODY_TOO_LARGE" });
+      }
+    expect(
+      await acquireHttp(server.url.origin + "/tiny", {
+        ...local,
+        maxBytes: 1,
+        headers: { "accept-encoding": "gzip" },
+      }),
+    ).toMatchObject({ text: "x" });
+    expect(encodings.at(-1)).toBe("gzip");
+  } finally {
+    server.stop(true);
+  }
+});
 
 test("URL validation rejects credentials, unsupported schemes and private address forms", () => {
   for (const input of [
@@ -169,7 +289,7 @@ test("Vercel Security Checkpoint header and title escalate without body false po
   ).toBe(true);
   expect(
     isVercelChallenge(200, new Headers({ "x-vercel-mitigated": "challenge" })),
-  ).toBe(false);
+  ).toBe(true);
   expect(isVercelChallenge(429, new Headers())).toBe(false);
   expect(
     isVercelChallenge(200, new Headers({ "x-vercel-mitigated": "allow" })),

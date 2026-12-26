@@ -53,6 +53,8 @@ Use `--js` (`js: true`) to go straight to the browser or `--http` (`http: true`)
 
 The last command resumes the `docs` run from the table. Use the same state directory when resuming. The default database is `~/.local/state/obx/state.sqlite`. Set `XDG_STATE_HOME` to change the parent directory or `--state-path` to select a database.
 
+Cancelled crawls and crawls with pending work are exempt from the 20-run history limit. Resume within seven days of the last update. A crash can leave a run marked as running; those runs expire after one day without updates.
+
 ### Interactive browser (`obx browse`)
 
 `obx browse` runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs and link `/url:` targets, `click` auto-recovers from sticky/overlay interception (or pass `--force`), `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler with automatic embedded JSON (`ld+json` / `__NEXT_DATA__`) fallback when rendered DOM is truncated, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).

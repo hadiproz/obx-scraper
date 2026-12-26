@@ -31,6 +31,10 @@ const migrations = [
     state TEXT NOT NULL CHECK(state IN ('started','confirmed','ACTION_UNCERTAIN'))
   ) STRICT;
 `,
+  `CREATE TABLE crawl_seeds (
+    run_id TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+    origin TEXT NOT NULL
+  ) STRICT;`,
 ];
 
 export interface PruneStats {
@@ -66,7 +70,12 @@ function pruneDb(db: Database, now = Date.now()): PruneStats {
         .run(now - ABANDONED_RUN_TTL_MS).changes;
       const r3 = db
         .query(
-          "DELETE FROM runs WHERE run_id IN (SELECT run_id FROM runs WHERE status!='running' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
+          `DELETE FROM runs WHERE run_id IN (
+            SELECT run_id FROM runs WHERE status!='running'
+            AND NOT (kind='crawl' AND (status IN ('cancelled','paused') OR EXISTS (
+              SELECT 1 FROM requests WHERE requests.run_id=runs.run_id AND state IN ('pending','leased')
+            )))
+            ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
         )
         .run(MAX_FINISHED_RUNS).changes;
       const c1 = db

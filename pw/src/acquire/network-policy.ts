@@ -72,6 +72,7 @@ export interface HttpOptions {
   headers?: HeadersInit;
   format?: "markdown" | "text" | "html" | "rawHtml" | "json";
   probeMarkdownSiblings?: boolean;
+  preferHtml?: boolean;
   maxBytes?: number;
 }
 
@@ -95,7 +96,8 @@ export async function followRedirects(
     new Headers(custom).forEach((v, k) => headers.set(k, v));
     // Pin the connection to a checked IP while retaining virtual host and TLS identity.
     headers.set("host", url.host);
-    headers.set("accept-encoding", "identity");
+    if (!headers.has("accept-encoding"))
+      headers.set("accept-encoding", "gzip, br, deflate");
     const response = await fetch(target, {
       headers,
       signal: deadline.signal(),

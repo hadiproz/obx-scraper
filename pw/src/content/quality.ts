@@ -29,6 +29,7 @@ export function isThinShell(
 ) {
   return (
     transportBytes !== null &&
+    usefulChars < 1000 &&
     ((transportBytes > 50_000 && usefulChars / transportBytes < 0.005) ||
       (transportBytes >= 3000 && usefulChars < 200))
   );

@@ -6,6 +6,7 @@ import {
 } from "./network-policy";
 import {
   isBotBlock,
+  isExemptHttp200Content,
   isCloudflareChallenge,
   isVercelChallenge,
   isVercelCheckpointHtml,
@@ -95,7 +96,8 @@ export async function collectBody(
     `Response exceeds ${maxBytes} bytes`,
   );
   const size = Number(response.headers.get("content-length"));
-  if (size > maxBytes) {
+  // Bun decodes the stream but retains the encoded Content-Length header.
+  if (size > maxBytes && !response.headers.has("content-encoding")) {
     await response.body?.cancel();
     throw overflow;
   }
@@ -261,6 +263,7 @@ export async function acquireHttp(
   let custom = options.headers;
   let refreshed = false;
   const accept =
+    options.preferHtml ||
     options.format === "html" ||
     options.format === "rawHtml" ||
     options.format === "json"
@@ -357,9 +360,13 @@ export async function acquireHttp(
     }
     if (canEscalate && isVercelCheckpointHtml(body))
       return { escalate: true, reason: "vercel-challenge" };
-    if (canEscalate && isBotBlock(body))
-      return { escalate: true, reason: "bot-block" };
     const { title, text, refresh } = inspectHtml(body);
+    if (
+      canEscalate &&
+      isBotBlock(body) &&
+      !isExemptHttp200Content(status, title, text)
+    )
+      return { escalate: true, reason: "bot-block" };
     const next = response.ok && !refreshed && refreshTarget(refresh, url);
     if (next) {
       if (next.origin !== url.origin) custom = undefined;

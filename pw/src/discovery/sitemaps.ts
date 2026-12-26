@@ -6,13 +6,16 @@ import { collectBody } from "../acquire/http";
 import type { ScrapeRequest } from "../runtime/request";
 import type { ScrapeResult } from "../runtime/result";
 import {
-  extractLinks,
+  canonicalSeed,
+  discoveryLinks,
+  discoveryScope,
   linkFilter,
   normalizeUrl,
   type LinkOptions,
 } from "./links";
 
 export interface MapRequest extends LinkOptions {
+  onWarning?: (message: string) => void;
   url: string;
   query?: string;
   maxUrls?: number;
@@ -22,9 +25,13 @@ export interface MapRequest extends LinkOptions {
   httpOnly?: boolean;
   warmup?: boolean;
 }
+interface SitemapRequest extends MapRequest {
+  seed?: string;
+}
 export interface MapRuntime {
+  timeoutMs?: number;
   scrape(input: ScrapeRequest, signal?: AbortSignal): Promise<ScrapeResult>;
-  sitemapUrls(input: MapRequest, signal?: AbortSignal): Promise<string[]>;
+  sitemapUrls(input: SitemapRequest, signal?: AbortSignal): Promise<string[]>;
 }
 
 export function parseSitemap(xml: string, limit = 50000) {
@@ -63,7 +70,7 @@ export function parseSitemap(xml: string, limit = 50000) {
 }
 
 export async function sitemapUrls(
-  request: MapRequest,
+  request: SitemapRequest,
   allowPrivate = false,
   signal?: AbortSignal,
 ) {
@@ -72,8 +79,13 @@ export async function sitemapUrls(
   const cap = positive(request.maxUrls ?? 5000, "maxUrls");
   const maxDepth = request.maxSitemapDepth ?? 3;
   if (maxDepth !== 0) positive(maxDepth, "maxSitemapDepth");
-  const scope = linkFilter(root.href, { entireDomain: request.entireDomain });
-  const allowed = linkFilter(root.href, request);
+  const start = discoveryScope(
+    request.seed ?? root.href,
+    root.href,
+    request.entireDomain,
+  );
+  const scope = linkFilter(start, { entireDomain: request.entireDomain });
+  const allowed = linkFilter(start, request);
   async function read(url: string) {
     try {
       const hop = await followRedirects(
@@ -85,6 +97,10 @@ export async function sitemapUrls(
       );
       if (!hop.response.ok) {
         await hop.response.body?.cancel();
+        if (hop.response.status !== 404)
+          request.onWarning?.(
+            `Discovery request failed: HTTP ${hop.response.status}`,
+          );
         return "";
       }
       return new TextDecoder().decode(
@@ -92,6 +108,7 @@ export async function sitemapUrls(
       );
     } catch {
       deadline.assertNotExpired();
+      request.onWarning?.("Discovery request failed");
       return "";
     }
   }
@@ -130,27 +147,70 @@ export async function sitemapUrls(
   return [...found];
 }
 
+export async function optionalSitemaps(
+  runtime: MapRuntime,
+  request: SitemapRequest,
+  deadline: Deadline,
+) {
+  const timeoutMs = Math.max(
+    1,
+    Math.min(5000, Math.floor(deadline.timeout() / 3)),
+  );
+  const budget = new Deadline(timeoutMs, deadline.signal());
+  try {
+    return await budget.run(() =>
+      runtime.sitemapUrls({ ...request, timeoutMs }, budget.signal()),
+    );
+  } catch (error) {
+    deadline.assertNotExpired();
+    if (error instanceof ObxError && error.code === "INVALID_OPTION")
+      throw error;
+    request.onWarning?.(
+      budget.remainingMs()
+        ? "Sitemap discovery failed"
+        : "Sitemap discovery timed out",
+    );
+    return [];
+  }
+}
+
 export async function mapDomain(
   runtime: MapRuntime,
   request: MapRequest,
   signal?: AbortSignal,
 ) {
   const limit = positive(request.maxUrls ?? 5000, "maxUrls");
-  const [page, urls] = await Promise.all([
-    runtime.scrape(
-      {
-        url: request.url,
-        timeoutMs: request.timeoutMs,
-        onlyMainContent: false,
-        probeMarkdownSiblings: false,
-        js: request.js,
-        httpOnly: request.httpOnly,
-        warmup: request.warmup,
-      },
-      signal,
-    ),
-    runtime.sitemapUrls(request, signal),
-  ]);
+  const seed = normalizeUrl(validateUrl(request.url, true).href)!;
+  const deadline = new Deadline(request.timeoutMs ?? runtime.timeoutMs, signal);
+  const page = await runtime.scrape(
+    {
+      url: request.url,
+      timeoutMs: request.timeoutMs,
+      onlyMainContent: false,
+      probeMarkdownSiblings: false,
+      preferHtml: true,
+      js: request.js,
+      httpOnly: request.httpOnly,
+      warmup: request.warmup,
+    },
+    deadline.signal(),
+  );
+  const start = canonicalSeed(
+    seed,
+    page.state !== "failed" ? page.finalUrl : null,
+    request.entireDomain,
+  );
+  const urls = await optionalSitemaps(
+    runtime,
+    {
+      ...request,
+      seed,
+      url: start,
+      onWarning: request.onWarning ?? console.warn,
+    },
+    deadline,
+  );
+  deadline.assertNotExpired();
   if (page.state === "failed" && !urls.length) {
     const issue = page.errors[0];
     throw new ObxError(
@@ -159,13 +219,11 @@ export async function mapDomain(
     );
   }
   const links = new Map<string, string>();
-  const start = normalizeUrl(request.url)!;
   if (linkFilter(start, request)(start)) links.set(start, "");
-  for (const { url, anchor } of extractLinks(
-    page.content.rawHtml ?? "",
-    page.finalUrl ?? start,
+  for (const { url, anchor } of discoveryLinks(
+    page,
     request,
-    start,
+    discoveryScope(seed, start, request.entireDomain),
   ))
     links.set(url, anchor);
   for (const url of urls) if (!links.has(url)) links.set(url, "");
