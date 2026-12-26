@@ -268,7 +268,10 @@ function refreshTarget(value: string, from: URL) {
 
 export async function acquireHttp(
   input: string,
-  options: HttpOptions & { cooldowns?: HostCooldowns } = {},
+  options: HttpOptions & {
+    cooldowns?: HostCooldowns;
+    structuredExtraction?: boolean;
+  } = {},
   deadline = new Deadline(),
 ): Promise<AcquiredSource | Escalation> {
   let target = validateUrl(input, options.allowPrivateNetwork);
@@ -399,15 +402,7 @@ export async function acquireHttp(
       : /<script\b(?![^>]*\btype\s*=\s*["']?application\/(?:ld\+)?json)(?:[^>]*\bsrc\s*=|[^>]*>\s*[\w$({])/i.test(
           body,
         );
-    if (
-      canEscalate &&
-      response.ok &&
-      !["rawHtml", "html", "json"].includes(options.format ?? "") &&
-      (quality.reason === "THIN_SHELL" ||
-        (quality.state !== "ok" && needsRendering))
-    )
-      return { escalate: true, reason: "thin-shell" };
-    return {
+    const source: AcquiredSource = {
       ...base,
       decodingWarnings,
       mode: "http-html",
@@ -415,5 +410,18 @@ export async function acquireHttp(
       text,
       rawHtml: body,
     };
+    if (
+      canEscalate &&
+      response.ok &&
+      !["rawHtml", "html"].includes(options.format ?? "") &&
+      (quality.reason === "THIN_SHELL" ||
+        (quality.state !== "ok" && needsRendering))
+    ) {
+      if (options.structuredExtraction && needsRendering)
+        return { escalate: true, reason: "thin-shell", candidate: source };
+      if (!options.structuredExtraction && options.format !== "json")
+        return { escalate: true, reason: "thin-shell" };
+    }
+    return source;
   }
 }

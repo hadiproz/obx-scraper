@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { stopAllSessions } from "@obx/core";
@@ -176,6 +176,61 @@ test("obx browse full daemon lifecycle: open -> snapshot -> click -> fill -> rea
   expect(close.exit).toBe(0);
   expect(JSON.parse(close.out).data.stopped).toBe(true);
 }, 25000);
+
+test("browse preflight rejects invalid commands and dry-runs offline without a daemon", async () => {
+  const name = "offline";
+  const run = (args: string[], stdin?: string) =>
+    runCmd(obxBin, ["browse", ...args, "--session", name, "--json"], stdin);
+  const first = { kind: "open", url: base + "/app?secret=private" };
+  for (const bad of [
+    { kind: "bogus" },
+    { kind: "press", target: "#note" },
+    { kind: "wait", ms: false },
+    { kind: "read", foo: 1 },
+  ]) {
+    const res = await run([
+      "act",
+      JSON.stringify([first, bad]),
+      "--allow-private-network",
+    ]);
+    expect(res.exit).toBe(2);
+    expect(JSON.parse(res.out).error.message).toContain("Step 1");
+  }
+  for (const args of [
+    ["open", "bad-url"],
+    ["open", base, "--proxy", "oops"],
+    ["wait"],
+    ["wait", "--ms", "2", "--text", "hello"],
+    ["tabs", "new", "bad-url"],
+    ["recon", "--limit", "201"],
+    ["shot", "--ref", "bad"],
+    ["open", base, "--dry-run"],
+    ["snapshot", "--force"],
+  ])
+    expect((await run(args)).exit).toBe(2);
+  const res = await run(
+    [
+      "act",
+      "-",
+      "--dry-run",
+      "--read-only",
+      "--state",
+      join(root, "missing.json"),
+    ],
+    JSON.stringify([first, { kind: "snapshot" }]),
+  );
+  expect(res.exit).toBe(0);
+  expect(JSON.parse(res.out).data).toEqual({
+    ok: true,
+    dryRun: true,
+    readOnly: true,
+    stepCount: 2,
+    steps: [{ kind: "open" }, { kind: "snapshot" }],
+  });
+  expect(res.out).not.toContain("private");
+  for (const suffix of ["lock", "sock", "json"])
+    expect(existsSync(join(sessionDir, `${name}.${suffix}`))).toBe(false);
+}, 10000);
 
 test("obx browse act supports inline JSON, @recipe.json, stdin, and --read-only (exit 2)", async () => {
   const s = "cli-act";

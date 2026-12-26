@@ -87,6 +87,15 @@ export async function compileHtml(
     metadata: Metadata,
     truncated = false;
   const warnings: string[] = [];
+  async function streamSelection() {
+    if (opts.contentSelector === undefined)
+      return streamHtml(rawHtml, opts.maxMarkdownBytes);
+    const { parsePage } = await import("./defuddle");
+    return streamHtml(
+      parsePage(rawHtml, opts.contentSelector).element!.outerHTML,
+      opts.maxMarkdownBytes,
+    );
+  }
 
   if (
     gear === "defuddle" &&
@@ -99,12 +108,7 @@ export async function compileHtml(
     metadata = { title: full.title };
     truncated = full.truncated;
   } else if (gear === "html-stream") {
-    let input = rawHtml;
-    if (opts.contentSelector !== undefined) {
-      const { parsePage } = await import("./defuddle");
-      input = parsePage(rawHtml, opts.contentSelector).element!.outerHTML;
-    }
-    const full = streamHtml(input, opts.maxMarkdownBytes);
+    const full = await streamSelection();
     markdown = full.markdown;
     metadata = { title: full.title };
     truncated = full.truncated;
@@ -119,7 +123,7 @@ export async function compileHtml(
     } catch (error) {
       if (error instanceof ObxError) throw error;
       gear = "html-stream";
-      const full = streamHtml(rawHtml, opts.maxMarkdownBytes);
+      const full = await streamSelection();
       markdown = full.markdown;
       metadata = { title: full.title };
       truncated = full.truncated;
@@ -131,7 +135,11 @@ export async function compileHtml(
   const mainProse =
     wantMain && (targetFormat === "markdown" || targetFormat === "text");
   let usedEmbedded = false;
-  if (mainProse && parsed.text.length < 1200) {
+  if (
+    mainProse &&
+    opts.contentSelector === undefined &&
+    parsed.text.length < 1200
+  ) {
     const embedded = extractEmbeddedArticle(rawHtml);
     if (
       embedded &&

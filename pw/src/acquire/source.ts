@@ -23,6 +23,7 @@ export interface AcquiredSource {
 }
 
 export interface Escalation {
+  candidate?: AcquiredSource;
   escalate: true;
   reason:
     | "cf-challenge"

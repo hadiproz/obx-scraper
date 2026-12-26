@@ -260,6 +260,43 @@ test("versioned snapshots have stable hashes, escaped pointers, ordered array in
   expect(many.truncated).toBe(true);
 });
 
+test("a small selector is scored independently of catalog transport bytes", async () => {
+  const detail = "Seasonal apples from the valley";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return new Response(
+        `<html><body><article id="detail">${detail}</article><div id="empty"></div>${"<p>Other catalog entries with unrelated prose.</p>".repeat(1200)}</body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({ allowPrivateNetwork: true });
+  try {
+    for (const onlyMainContent of [true, false]) {
+      const request = { url: server.url.href, onlyMainContent };
+      const result = await runtime.scrape({
+        ...request,
+        contentSelector: "#detail",
+      });
+      expect(result.source.transportBytes).toBeGreaterThan(50000);
+      expect(result).toMatchObject({
+        state: "ok",
+        content: { text: detail },
+        acquisitionMode: "http-html",
+      });
+      expect(
+        (await runtime.scrape({ ...request, contentSelector: "#empty" }))
+          .quality?.reason,
+      ).toBe("INSUFFICIENT_CONTENT");
+    }
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
+
 test("HTTP and browser reads share quality, redaction, schema projections and change tracking", async () => {
   const server = Bun.serve({
     hostname: "127.0.0.1",

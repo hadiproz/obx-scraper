@@ -244,6 +244,54 @@ test("compiler output truncation produces partial results and bypasses cache", a
   }
 });
 
+test("HTML negotiation preserves structured SPA escalation and static matches", async () => {
+  const table = "<table><tr><th>Fruit</th></tr><tr><td>Apple</td></tr></table>";
+  const hits: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      hits.push(`${path} ${req.headers.get("accept")}`);
+      return new Response(
+        `<html><title>Fruit catalog</title><body>${path === "/static" ? table : ""}<script>document.body.innerHTML = '<p>Fresh orchard produce available today.</p>${table}'</script></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({ ...local, probeMarkdownSiblings: true });
+  const request = { url: server.url.href, includeTables: true };
+  try {
+    expect(await runtime.scrape({ ...request, httpOnly: true })).toMatchObject({
+      acquisitionMode: "http-html",
+    });
+    expect(
+      await runtime.scrape({
+        ...request,
+        url: request.url + "static",
+        format: "json",
+      }),
+    ).toMatchObject({ acquisitionMode: "http-html", state: "ok" });
+    expect(hits).toEqual([
+      expect.stringMatching(/^\/ text\/html/),
+      expect.stringMatching(/^\/static text\/html/),
+    ]);
+    expect(runtime.stats().browserSpawns).toBe(0);
+    for (const format of [undefined, "json"] as const) {
+      const result = await runtime.scrape({ ...request, format });
+      expect(result).toMatchObject({
+        state: "ok",
+        acquisitionMode: "browser",
+        warnings: ["thin-shell"],
+      });
+      expect(result.content.tables).toHaveLength(1);
+    }
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+}, 15000);
+
 test("parallel SPA escalation and repeated calls share a single owned engine", async () => {
   const runtime = createRuntime(local);
   const scrape = () => runtime.scrape({ url: site.origin + "/spa" });

@@ -4,11 +4,14 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { Deadline, ObxError } from "../runtime/deadline";
+import { validateCommand, validateLaunch } from "./contract";
 import { BrowseSession, type BrowseSessionOptions } from "./session";
 
 export interface SessionMeta {
@@ -29,6 +32,8 @@ export interface DaemonConfig extends DaemonStartOptions {
 }
 
 interface RpcRequest {
+  budgetMs?: number;
+  launch?: DaemonStartOptions;
   id: string;
   method: string;
   params?: Record<string, unknown>;
@@ -44,7 +49,7 @@ interface RpcResponse {
 const SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export function validateSessionName(name: string) {
-  if (!SESSION_NAME_RE.test(name)) {
+  if (typeof name !== "string" || !SESSION_NAME_RE.test(name)) {
     throw new ObxError(
       "INVALID_OPTION",
       `Invalid session name "${name}". Expected [A-Za-z0-9][A-Za-z0-9_.-]{0,63}`,
@@ -72,6 +77,7 @@ export function sessionPaths(name: string, dir = sessionDir()) {
     dir,
     socketPath: join(dir, `${name}.sock`),
     metaPath: join(dir, `${name}.json`),
+    lockPath: join(dir, `${name}.lock`),
   };
 }
 
@@ -90,6 +96,65 @@ function pidAlive(pid: number) {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function publish(path: string, data: string) {
+  const tmp = `${path}.${crypto.randomUUID()}`;
+  try {
+    writeFileSync(tmp, data, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, path);
+  } finally {
+    removeFile(tmp);
+  }
+}
+
+function readLock(path: string) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function releaseLock(path: string, owner: string) {
+  if (readLock(path) === owner) removeFile(path);
+}
+
+function claimLock(path: string) {
+  const owner = JSON.stringify({
+    pid: process.pid,
+    token: crypto.randomUUID(),
+  });
+  try {
+    writeFileSync(path, owner, { flag: "wx", mode: 0o600 });
+    return owner;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const saved = readLock(path);
+  if (saved === undefined) return;
+  try {
+    const parsed = JSON.parse(saved);
+    if (pidAlive(typeof parsed === "number" ? parsed : parsed.pid)) return;
+  } catch {
+    // An exclusive create may still be writing its PID.
+    if (
+      Date.now() -
+        (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) <
+      2000
+    )
+      return;
+  }
+  // Serialize stale-owner recovery and recheck after winning the race.
+  const guard = `${path}.reap`;
+  const recovery = claimLock(guard);
+  if (recovery) {
+    try {
+      releaseLock(path, saved);
+    } finally {
+      releaseLock(guard, recovery);
+    }
   }
 }
 
@@ -133,11 +198,18 @@ function sendRpc(
   method: string,
   params: Record<string, unknown> = {},
   timeoutMs = 30_000,
+  launch?: DaemonStartOptions,
 ): Promise<unknown> {
   return new Promise((resolvePromise, rejectPromise) => {
     const id = crypto.randomUUID();
     const payload =
-      JSON.stringify({ id, method, params } satisfies RpcRequest) + "\n";
+      JSON.stringify({
+        id,
+        method,
+        params,
+        budgetMs: timeoutMs,
+        launch,
+      } satisfies RpcRequest) + "\n";
     let settled = false;
     let buffer = "";
     const decoder = new TextDecoder();
@@ -165,6 +237,10 @@ function sendRpc(
       unix: socketPath,
       socket: {
         open(socket) {
+          if (settled) {
+            socket.end();
+            return;
+          }
           socketRef = socket;
           writeSocket(socket, payload);
         },
@@ -178,6 +254,7 @@ function sendRpc(
           const line = buffer.slice(0, nl).trim();
           try {
             const response = JSON.parse(line) as RpcResponse;
+            if (response.id !== id) throw new Error("Mismatched response ID");
             if (!response.ok) {
               finish(
                 new ObxError(
@@ -250,26 +327,47 @@ async function sessionHealth(
     // Metadata can be absent during startup.
   }
   const stale = pong === null && !meta;
-  if (stale) {
-    removeFile(socketPath);
-    removeFile(metaPath);
-  }
   return { pong, meta, stale };
 }
 
 export async function runBrowseDaemon(config: DaemonConfig) {
-  const { dir, socketPath, metaPath } = sessionPaths(
+  const { name, ...options } = config;
+  validateLaunch(options);
+  const { dir, socketPath, metaPath, lockPath } = sessionPaths(
     config.name,
     sessionDir(config.sessionDir),
   );
   ensureSessionDir(dir);
+  const reservation = Bun.env.OBX_DAEMON_OWNER ?? claimLock(lockPath);
+  if (!reservation || readLock(lockPath) !== reservation)
+    throw new ObxError("SESSION_BUSY", `Lost startup reservation for ${name}`);
+  if (
+    !Bun.env.OBX_DAEMON_OWNER &&
+    !(await sessionHealth(socketPath, metaPath, 400)).stale
+  ) {
+    releaseLock(lockPath, reservation);
+    throw new ObxError("SESSION_BUSY", `Session ${name} is already running`);
+  }
+  const owner = JSON.stringify({
+    pid: process.pid,
+    token: JSON.parse(reservation).token,
+  });
+  publish(lockPath, owner);
+  function cleanup() {
+    if (readLock(lockPath) !== owner) return;
+    removeFile(socketPath);
+    removeFile(metaPath);
+    releaseLock(lockPath, owner);
+  }
+  process.on("exit", cleanup);
 
-  const idleTimeoutSec =
-    config.idleTimeoutSec !== undefined &&
-    Number.isFinite(config.idleTimeoutSec) &&
-    config.idleTimeoutSec > 0
-      ? config.idleTimeoutSec
-      : 300;
+  const idleTimeoutSec = config.idleTimeoutSec ?? 300;
+  const effective: DaemonStartOptions = {
+    allowPrivateNetwork: false,
+    stealth: true,
+    idleTimeoutSec,
+    ...options,
+  };
   const createdAt = new Date().toISOString();
   const session = new BrowseSession(config);
   let shuttingDown = false;
@@ -284,9 +382,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       idleTimeoutSec,
       url: session.url,
     };
-    writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", {
-      mode: 0o600,
-    });
+    publish(metaPath, JSON.stringify(meta, null, 2) + "\n");
   }
 
   async function shutdown(exitCode = 0) {
@@ -299,8 +395,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       // Ignore listener stop errors.
     }
     await session.close().catch(() => {});
-    removeFile(socketPath);
-    removeFile(metaPath);
+    cleanup();
     process.exit(exitCode);
   }
 
@@ -310,7 +405,6 @@ export async function runBrowseDaemon(config: DaemonConfig) {
   }
 
   async function dispatch(method: string, params: Record<string, unknown>) {
-    if (method !== "ping") resetIdleTimer();
     switch (method) {
       case "ping":
         return { pong: true, pid: process.pid, url: session.url };
@@ -436,6 +530,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
   }
 
   let queue = Promise.resolve();
+  let pending = 0;
   const buffers = new WeakMap<object, { text: string; decoder: TextDecoder }>();
 
   listener = Bun.listen({
@@ -474,18 +569,38 @@ export async function runBrowseDaemon(config: DaemonConfig) {
           const respond = async () => {
             const id = req.id ?? "";
             try {
+              if (!buffers.has(socket) || shuttingDown) return;
               const params = req.params ?? {};
-              if (
-                req.method === "act" &&
-                typeof params.timeoutMs === "number"
-              ) {
-                params.timeoutMs -= Math.floor(performance.now() - received);
-                if (params.timeoutMs <= 0)
-                  throw new ObxError(
-                    "DEADLINE_EXCEEDED",
-                    "Recipe deadline exceeded while queued; 0 completed steps",
-                  );
+              validateCommand(req.method, params);
+              if (req.launch) {
+                validateLaunch(req.launch);
+                for (const key of Object.keys(
+                  req.launch,
+                ) as (keyof DaemonStartOptions)[]) {
+                  if (key === "sessionDir" || key === "timeoutMs") continue;
+                  if (req.launch[key] !== effective[key])
+                    throw new ObxError(
+                      "SESSION_CONFIG_MISMATCH",
+                      `Session differs on ${key}`,
+                    );
+                }
               }
+              const key =
+                req.method === "snapshot" || req.method === "wait"
+                  ? "timeout"
+                  : "timeoutMs";
+              const budget = Math.min(
+                req.budgetMs ?? 30000,
+                (params[key] as number | undefined) ?? 0x7fffffff,
+              );
+              const remaining =
+                budget - Math.floor(performance.now() - received);
+              if (!Number.isSafeInteger(remaining) || remaining <= 0)
+                throw new ObxError(
+                  "DEADLINE_EXCEEDED",
+                  "Command expired while queued; 0 completed steps",
+                );
+              params[key] = remaining;
               const result = await dispatch(req.method, params);
               const response: RpcResponse = { id, ok: true, result };
               writeSocket(socket, JSON.stringify(response) + "\n");
@@ -503,7 +618,13 @@ export async function runBrowseDaemon(config: DaemonConfig) {
             }
           };
           if (req.method === "ping") void respond();
-          else queue = queue.then(respond);
+          else {
+            clearTimeout(idleTimer);
+            pending++;
+            queue = queue.then(respond).finally(() => {
+              if (--pending === 0 && !shuttingDown) resetIdleTimer();
+            });
+          }
         }
       },
       close(socket) {
@@ -531,48 +652,57 @@ export async function runBrowseDaemon(config: DaemonConfig) {
   process.on("SIGHUP", onSignal);
 }
 
-async function spawnDaemon(name: string, options: DaemonStartOptions) {
-  const dir = sessionDir(options.sessionDir);
-  const { socketPath } = sessionPaths(name, dir);
-  ensureSessionDir(dir);
-
-  const entryPath = resolve(import.meta.dir, "daemon-entry.ts");
-  const config: DaemonConfig = {
-    ...options,
-    name,
-    sessionDir: dir,
-  };
-  const child = Bun.spawn([process.execPath, entryPath], {
-    env: {
-      ...Bun.env,
-      OBX_DAEMON_CONFIG: JSON.stringify(config),
+async function spawnDaemon(
+  config: DaemonConfig,
+  reservation: string,
+  deadline: Deadline,
+) {
+  const { socketPath, lockPath } = sessionPaths(config.name, config.sessionDir);
+  const child = Bun.spawn(
+    [process.execPath, resolve(import.meta.dir, "daemon-entry.ts")],
+    {
+      env: {
+        ...Bun.env,
+        OBX_DAEMON_CONFIG: JSON.stringify(config),
+        OBX_DAEMON_OWNER: reservation,
+      },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      detached: true,
     },
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "pipe",
-    detached: true,
-  });
-
-  const deadline = new Deadline(Math.min(options.timeoutMs ?? 15_000, 15_000));
-  while (child.exitCode === null && !child.signalCode) {
-    deadline.assertNotExpired();
-    if (existsSync(socketPath)) {
-      const pong = await pingSocket(socketPath, 400);
-      if (pong) {
-        child.unref();
-        return;
-      }
-    }
-    await Bun.sleep(20);
-  }
-
-  const stderr = child.stderr
-    ? await new Response(child.stderr).text().catch(() => "")
-    : "";
-  throw new ObxError(
-    "DAEMON_START_FAILED",
-    `Browse daemon failed to start (exit ${child.exitCode}): ${stderr.trim() || "unknown error"}`,
   );
+  try {
+    while (child.exitCode === null && !child.signalCode) {
+      deadline.assertNotExpired();
+      if (existsSync(socketPath)) {
+        const pong = await pingSocket(
+          socketPath,
+          Math.min(deadline.timeout(), 400),
+        );
+        if (pong?.pid === child.pid) {
+          child.unref();
+          return;
+        }
+      }
+      await Bun.sleep(Math.min(20, deadline.timeout()));
+    }
+    throw new ObxError(
+      "DAEMON_START_FAILED",
+      `Browse daemon failed to start (exit ${child.exitCode})`,
+    );
+  } catch (error) {
+    if (child.exitCode === null && !child.signalCode) child.kill();
+    await child.exited;
+    const saved = readLock(lockPath);
+    if (
+      saved &&
+      saved ===
+        JSON.stringify({ pid: child.pid, token: JSON.parse(reservation).token })
+    )
+      releaseLock(lockPath, saved);
+    throw error;
+  }
 }
 
 export async function callSession(
@@ -580,42 +710,63 @@ export async function callSession(
   method: string,
   params: Record<string, unknown> = {},
   startOptions?: DaemonStartOptions,
+  timeoutMs?: number,
 ) {
+  validateCommand(method, params);
+  if (startOptions) validateLaunch(startOptions);
   const dir = sessionDir(startOptions?.sessionDir);
-  const { socketPath, metaPath } = sessionPaths(name, dir);
-  const rpcTimeoutMs =
-    (params.timeoutMs as number | undefined) ??
-    (params.timeout as number | undefined) ??
-    startOptions?.timeoutMs ??
-    30_000;
-
-  const { pong, stale } = await sessionHealth(socketPath, metaPath, 400);
-  if (!pong) {
+  const { socketPath, metaPath, lockPath } = sessionPaths(name, dir);
+  const deadline = new Deadline(
+    timeoutMs ??
+      (params.timeoutMs as number | undefined) ??
+      (params.timeout as number | undefined) ??
+      startOptions?.timeoutMs ??
+      30000,
+  );
+  const health = () =>
+    sessionHealth(socketPath, metaPath, Math.min(400, deadline.timeout()));
+  for (;;) {
+    const { pong, stale, meta } = await health();
+    if (pong) break;
+    // The listener may have appeared between the socket probe and metadata read.
+    if (pong === null && meta && existsSync(socketPath)) {
+      if ((await health()).pong) break;
+    }
+    deadline.assertNotExpired();
     if (!stale)
       throw new ObxError(
         "SESSION_BUSY",
         `Session "${name}" is busy or unavailable`,
       );
-    if (!startOptions) {
+    if (!startOptions)
       throw new ObxError(
         "SESSION_NOT_FOUND",
         `Session "${name}" is not running. Run 'obx browse open <url>' first.`,
       );
+    ensureSessionDir(dir);
+    const reservation = claimLock(lockPath);
+    if (!reservation) {
+      await Bun.sleep(Math.min(20, deadline.timeout()));
+      continue;
     }
-    await spawnDaemon(name, startOptions);
-    if (!(await pingSocket(socketPath, 500)))
-      throw new ObxError(
-        "DAEMON_START_FAILED",
-        `Session "${name}" did not respond after startup`,
+    try {
+      const current = await health();
+      if (current.pong) break;
+      if (!current.stale)
+        throw new ObxError("SESSION_BUSY", "Session is unavailable");
+      removeFile(socketPath);
+      removeFile(metaPath);
+      await spawnDaemon(
+        { ...startOptions, name, sessionDir: dir },
+        reservation,
+        deadline,
       );
+      break;
+    } finally {
+      releaseLock(lockPath, reservation);
+    }
   }
-
-  return sendRpc(
-    socketPath,
-    method,
-    method === "act" ? { ...params, timeoutMs: rpcTimeoutMs } : params,
-    rpcTimeoutMs + 5_000,
-  );
+  return sendRpc(socketPath, method, params, deadline.timeout(), startOptions);
 }
 
 export async function listSessions(
@@ -633,8 +784,25 @@ export async function listSessions(
   const sessions: SessionMeta[] = [];
   for (const name of [...names].sort()) {
     if (!SESSION_NAME_RE.test(name)) continue;
-    const { socketPath, metaPath } = sessionPaths(name, dir);
-    const { pong, meta } = await sessionHealth(socketPath, metaPath, 300);
+    const { socketPath, metaPath, lockPath } = sessionPaths(name, dir);
+    const { pong, meta, stale } = await sessionHealth(
+      socketPath,
+      metaPath,
+      300,
+    );
+    if (stale) {
+      const reservation = claimLock(lockPath);
+      if (reservation) {
+        try {
+          if ((await sessionHealth(socketPath, metaPath, 300)).stale) {
+            removeFile(socketPath);
+            removeFile(metaPath);
+          }
+        } finally {
+          releaseLock(lockPath, reservation);
+        }
+      }
+    }
     if (pong || meta) {
       sessions.push({
         name,
@@ -651,49 +819,15 @@ export async function listSessions(
 export async function stopSession(name: string, dirOverride?: string) {
   const dir = sessionDir(dirOverride);
   const { socketPath, metaPath } = sessionPaths(name, dir);
-  let meta: SessionMeta | null = null;
-  try {
-    meta = (await Bun.file(metaPath).json()) as SessionMeta;
-  } catch {
-    meta = null;
-  }
-  let stopped = false;
-  if (existsSync(socketPath)) {
-    try {
-      await sendRpc(socketPath, "close", {}, 1500);
-      stopped = true;
-    } catch {
-      // Fall back to process signal below.
-    }
-  }
-  if (meta?.pid && pidAlive(meta.pid)) {
-    const deadline = Date.now() + 1500;
-    while (pidAlive(meta.pid) && Date.now() < deadline) {
-      await Bun.sleep(25);
-    }
-    if (pidAlive(meta.pid)) {
-      try {
-        process.kill(meta.pid, "SIGTERM");
-        stopped = true;
-      } catch {
-        // Ignore.
-      }
-      const killAt = Date.now() + 500;
-      while (pidAlive(meta.pid) && Date.now() < killAt) {
-        await Bun.sleep(25);
-      }
-      if (pidAlive(meta.pid)) {
-        try {
-          process.kill(meta.pid, "SIGKILL");
-        } catch {
-          // Ignore.
-        }
-      }
-    }
-  }
-  removeFile(socketPath);
-  removeFile(metaPath);
-  return { name, stopped };
+  const { pong } = await sessionHealth(socketPath, metaPath, 400);
+  if (!pong) return { name, stopped: false };
+  const { lockPath } = sessionPaths(name, dir);
+  const owner = readLock(lockPath);
+  await sendRpc(socketPath, "close", {}, 1500);
+  const end = Date.now() + 2000;
+  while (owner && readLock(lockPath) === owner && Date.now() < end)
+    await Bun.sleep(20);
+  return { name, stopped: true };
 }
 
 export async function stopAllSessions(dirOverride?: string) {

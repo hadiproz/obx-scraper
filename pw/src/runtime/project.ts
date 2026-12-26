@@ -90,10 +90,18 @@ export async function project(
     title,
     // A rendered document can have a short status message and a meaningful page title.
     text:
-      source.mode === "browser" && text && title && !text.startsWith(title)
+      request.contentSelector === undefined &&
+      source.mode === "browser" &&
+      text &&
+      title &&
+      !text.startsWith(title)
         ? `${title} ${text}`
         : text,
     http: source.mode === "http-html",
+    scopedBytes:
+      request.contentSelector === undefined
+        ? undefined
+        : new TextEncoder().encode(markdown).length,
     structural: media
       ? media.length > 0
       : stage === "metadata"

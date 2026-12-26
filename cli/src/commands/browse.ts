@@ -1,5 +1,8 @@
 import {
-  callSession,
+  callSession as rpc,
+  validateCommand,
+  validateLaunch,
+  validateSteps,
   listSessions,
   ObxError,
   stopAllSessions,
@@ -9,7 +12,6 @@ import {
   type BrowseShotResult,
   type BrowseSnapshotResult,
   type BrowseStateSaveResult,
-  type BrowseStep,
   type BrowseTabInfo,
   type DaemonStartOptions,
   type PageRead,
@@ -33,6 +35,7 @@ const browseFlags = {
   session: str,
   "idle-timeout": str,
   "read-only": bool,
+  "dry-run": bool,
   all: bool,
   scope: str,
   interactive: bool,
@@ -57,7 +60,18 @@ const browseFlags = {
   state: str,
 };
 
-const MUTATING_COMMANDS = new Set(["click", "fill", "press", "select", "eval"]);
+const commandFlags: Record<string, string[]> = {
+  act: ["dry-run"],
+  close: ["all"],
+  snapshot: ["scope", "interactive"],
+  read: ["query", "full", "redact-pii", "format", "tables", "microdata"],
+  shot: ["full-page", "selector", "pdf", "ref"],
+  recon: ["limit"],
+  click: ["force", "no-heal"],
+  fill: ["no-heal"],
+  scroll: ["amount"],
+  wait: ["ms", "selector", "text", "text-gone", "url"],
+};
 
 export const help = `obx browse <subcommand> [args] [options]
 
@@ -84,14 +98,16 @@ Subcommands:
   wait [--ms N | --selector CSS | --text S | --text-gone S | --url S] [--timeout ms]
                                       Wait for condition
   eval <js>                           Evaluate JS and return JSON-safe value
-  act <JSON|@recipe.json|-> [--read-only]
+  act <JSON|@recipe.json|-> [--read-only] [--dry-run]
                                       Execute compound batch of steps in one round-trip
+  --dry-run                           Validate act offline and print step kinds only
 
 Common options:
   --session <name>                    Session name (default: "default")
   --idle-timeout <sec>                Auto-shutdown idle timeout in seconds (default: 300)
   --state <path>                      Load saved cookies/localStorage JSON on session launch
   --read-only                         Block mutating actions (exit 2)
+                                      Sites may react to navigation, hover, and scroll
   --platform <windows|macos|linux|host>
   --identity <name>                   Saved Obscura identity
   --storage-dir <dir>                 Persistent browser storage dir
@@ -113,7 +129,7 @@ function daemonOptions(
       f["idle-timeout"] as string | undefined,
       "idle-timeout",
     ),
-    allowPrivateNetwork: Boolean(f["allow-private-network"]),
+    allowPrivateNetwork: f["allow-private-network"] as boolean | undefined,
     statePath: f["state-path"] as string | undefined,
     storageStatePath: f.state as string | undefined,
     platform: choice(f.platform as string | undefined, [
@@ -130,14 +146,16 @@ function daemonOptions(
   };
 }
 
-async function readStepsInput(spec: string): Promise<BrowseStep[]> {
+async function readStepsInput(spec: string): Promise<unknown> {
   let raw: string;
   if (spec === "-") {
     raw = await Bun.stdin.text();
   } else if (spec.startsWith("@")) {
     const filePath = spec.slice(1);
     if (!filePath) usage("Expected file path after @");
-    raw = await Bun.file(filePath).text();
+    raw = await Bun.file(filePath)
+      .text()
+      .catch(() => usage("Cannot read recipe file"));
   } else {
     raw = spec;
   }
@@ -147,9 +165,7 @@ async function readStepsInput(spec: string): Promise<BrowseStep[]> {
   } catch {
     usage("Invalid act steps JSON");
   }
-  if (!Array.isArray(parsed) || !parsed.length)
-    usage("Expected a non-empty JSON array of steps");
-  return parsed as BrowseStep[];
+  return parsed;
 }
 
 export async function run(args: string[]) {
@@ -160,7 +176,48 @@ export async function run(args: string[]) {
   const session = validateSessionName(f.session ?? "default");
   const timeoutMs = number(f.timeout, "timeout");
 
-  if (f["read-only"] && MUTATING_COMMANDS.has(sub)) {
+  const launch = daemonOptions(f);
+  validateLaunch(launch);
+  const allowed = new Set([
+    "session",
+    "read-only",
+    ...Object.keys(display),
+    ...(Object.hasOwn(commandFlags, sub) ? commandFlags[sub] : []),
+  ]);
+  if (sub === "open" || sub === "act")
+    for (const flag of [...Object.keys(browser), "idle-timeout", "state"])
+      allowed.add(flag);
+  for (const [key, value] of Object.entries(f)) {
+    if (typeof value === "string" && !value.trim()) usage(`Empty --${key}`);
+    if (Object.hasOwn(browseFlags, key) && !allowed.has(key))
+      usage(`Unexpected --${key} for ${sub}`);
+  }
+  if (f.all && f.session) usage("Conflicting --session and --all flags");
+  function callSession(
+    name: string,
+    method: string,
+    params: Record<string, unknown>,
+    start?: DaemonStartOptions,
+  ) {
+    validateCommand(method, params);
+    return rpc(name, method, params, start, timeoutMs);
+  }
+  if (
+    f["read-only"] &&
+    ![
+      "open",
+      "act",
+      "snapshot",
+      "read",
+      "hover",
+      "scroll",
+      "wait",
+      "recon",
+      "sessions",
+      "shot",
+      "tabs",
+    ].includes(sub)
+  ) {
     throw new ObxError(
       "READ_ONLY",
       `Command "${sub}" is blocked in --read-only mode`,
@@ -209,7 +266,7 @@ export async function run(args: string[]) {
         session,
         "open",
         { url: rest[0], timeoutMs },
-        daemonOptions(f),
+        launch,
       )) as { url: string; title: string; status: number | null };
       return {
         data: { session, ...data },
@@ -219,6 +276,11 @@ export async function run(args: string[]) {
 
     case "tabs": {
       const [action = "list", arg] = rest;
+      if (f["read-only"] && action !== "list")
+        throw new ObxError(
+          "READ_ONLY",
+          "Tab changes are blocked in read-only mode",
+        );
       if (rest.length > 2)
         usage("obx browse tabs [list|new [url]|switch <index>|close [index]]");
       switch (action) {
@@ -499,18 +561,19 @@ export async function run(args: string[]) {
       if (rest.length !== 1 || !rest[0].trim())
         usage("Expected steps JSON, @file.json, or -");
       const steps = await readStepsInput(rest[0]);
-      if (f["read-only"]) {
-        for (let i = 0; i < steps.length; i++) {
-          if (MUTATING_COMMANDS.has(steps[i]?.kind)) {
-            throw new ObxError(
-              "READ_ONLY",
-              `Step ${i} (${steps[i].kind}) is blocked in --read-only mode`,
-            );
-          }
-        }
+      const readOnly = Boolean(f["read-only"]);
+      validateSteps(steps, readOnly);
+      if (f["dry-run"]) {
+        const data = {
+          ok: true,
+          dryRun: true,
+          readOnly,
+          stepCount: steps.length,
+          steps: steps.map(({ kind }) => ({ kind })),
+        };
+        return { data, text: stringify(data) };
       }
-      const startOptions =
-        steps[0]?.kind === "open" ? daemonOptions(f) : undefined;
+      const startOptions = steps[0].kind === "open" ? launch : undefined;
       const data = (await callSession(
         session,
         "act",

@@ -21,6 +21,7 @@ import { StateDatabase } from "../state/database";
 import { lookupHint, saveHint } from "../state/hints";
 import { attributes, fingerprint, matches } from "../targets/fingerprint";
 import { checkEpoch, epoch, observePage } from "../targets/observe";
+import { MAX_TELEMETRY, validateSteps } from "./contract";
 
 export interface BrowseSessionOptions extends EngineOptions {
   statePath?: string;
@@ -162,7 +163,10 @@ export type BrowseStep =
   | ({ kind: "snapshot" } & BrowseSnapshotOptions)
   | ({ kind: "read" } & BrowseReadOptions)
   | ({ kind: "click"; target: string } & BrowseActionOptions)
-  | ({ kind: "fill"; target: string; value: string } & BrowseActionOptions)
+  | ({ kind: "fill"; target: string; value: string } & Omit<
+      BrowseActionOptions,
+      "force"
+    >)
   | { kind: "press"; target: string; key: string; timeoutMs?: number }
   | { kind: "select"; target: string; value: string; timeoutMs?: number }
   | { kind: "hover"; target: string; timeoutMs?: number }
@@ -176,15 +180,6 @@ export type BrowseStep =
   | { kind: "eval"; expression: string; timeoutMs?: number }
   | { kind: "recon"; limit?: number };
 
-const MUTATING_STEPS = new Set<BrowseStep["kind"]>([
-  "click",
-  "fill",
-  "press",
-  "select",
-  "eval",
-]);
-
-const MAX_TELEMETRY = 200;
 const STATIC_ASSET_RE =
   /\.(?:js|mjs|cjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|map)(?:$|\?)/i;
 const API_PATH_RE = /\/(?:api|graphql|v\d+)\//i;
@@ -829,6 +824,7 @@ export class BrowseSession {
                 );
               } else {
                 const strictTimeout = Math.min(
+                  deadline.timeout(),
                   8_000,
                   Math.max(500, Math.floor(deadline.timeout() / 2)),
                 );
@@ -894,7 +890,11 @@ export class BrowseSession {
       } else {
         const strictClickTimeout =
           kind === "click"
-            ? Math.min(8_000, Math.max(500, Math.floor(deadline.timeout() / 2)))
+            ? Math.min(
+                deadline.timeout(),
+                8_000,
+                Math.max(500, Math.floor(deadline.timeout() / 2)),
+              )
             : deadline.timeout();
         const action =
           kind === "fill"
@@ -1285,35 +1285,26 @@ export class BrowseSession {
     options: { readOnly?: boolean; timeoutMs?: number } = {},
   ) {
     const deadline = this.budget(options.timeoutMs);
-    if (!Array.isArray(steps) || !steps.length)
-      throw new ObxError(
-        "INVALID_OPTION",
-        "act requires a non-empty array of steps",
-      );
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      if (!step || typeof step !== "object" || typeof step.kind !== "string")
-        throw new ObxError("INVALID_OPTION", `Invalid step at index ${i}`);
-      if (options.readOnly && MUTATING_STEPS.has(step.kind)) {
-        throw new ObxError(
-          "READ_ONLY",
-          `Step ${i} (${step.kind}) is blocked in read-only mode`,
-        );
-      }
-    }
+    validateSteps(steps, options.readOnly);
+    const plan = steps.map((step) => ({ ...step }));
     const results: {
       step: number;
       kind: BrowseStep["kind"];
       result: unknown;
     }[] = [];
     try {
-      for (let i = 0; i < steps.length; i++) {
-        const input = steps[i];
+      for (const [i, input] of plan.entries()) {
         const remaining = deadline.timeout();
         const step = {
           ...input,
-          timeoutMs: Math.min(input.timeoutMs ?? remaining, remaining),
-          timeout: Math.min(input.timeout ?? remaining, remaining),
+          timeoutMs: Math.min(
+            ("timeoutMs" in input && input.timeoutMs) || remaining,
+            remaining,
+          ),
+          timeout: Math.min(
+            ("timeout" in input && input.timeout) || remaining,
+            remaining,
+          ),
         };
         let result: unknown;
         switch (step.kind) {

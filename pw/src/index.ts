@@ -104,3 +104,8 @@ export {
   type DaemonStartOptions,
   type SessionMeta,
 } from "./browse/daemon";
+export {
+  validateCommand,
+  validateSteps,
+  validateLaunch,
+} from "./browse/contract";

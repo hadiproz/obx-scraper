@@ -1,9 +1,16 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BrowseSession,
+  type BrowseStep,
   callSession,
   listSessions,
   stopAllSessions,
@@ -351,6 +358,23 @@ test("BrowseSession.act runs compound steps and enforces readOnly before any ste
     ).rejects.toMatchObject({ code: "READ_ONLY" });
     expect(session.url).toBeNull();
 
+    for (const invalid of [
+      { kind: "unknown" },
+      { kind: "fill", target: "#note" },
+      { kind: "open", url: "invalid" },
+      { kind: "wait", ms: "5" },
+      { kind: "recon", limit: 201 },
+      { kind: "click", target: "#go", force: "yes" },
+    ]) {
+      await expect(
+        session.act([
+          { kind: "open", url: site.origin + "/page" },
+          invalid as BrowseStep,
+        ]),
+      ).rejects.toThrow("Step 1");
+      expect(session.url).toBeNull();
+    }
+
     // Valid read-only compound batch succeeds.
     const batch = await session.act(
       [
@@ -369,6 +393,59 @@ test("BrowseSession.act runs compound steps and enforces readOnly before any ste
     await session.close();
   }
 }, 20000);
+
+test("cold concurrent opens recover a dead owner and share one daemon and tab", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "obx-cold-"));
+  const options = {
+    sessionDir: dir,
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  };
+  const lock = join(dir, "cold.lock");
+  writeFileSync(lock, JSON.stringify({ pid: 99999999 }));
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return new Response(
+        `<html><head><script>document.title=String(sessionStorage.count=Number(sessionStorage.count||0)+1)</script></head></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const open = async () => {
+    const result = (await callSession(
+      "cold",
+      "open",
+      { url: server.url.href },
+      options,
+    )) as { title: string };
+    const ping = (await callSession("cold", "ping", {}, options)) as {
+      pid: number;
+    };
+    return { ...result, ...ping };
+  };
+  try {
+    const pair = await Promise.all([open(), open()]);
+    expect(pair.map((item) => item.title).sort()).toEqual(["1", "2"]);
+    const { pid } = JSON.parse(readFileSync(lock, "utf8"));
+    expect(pair.map((item) => item.pid)).toEqual([pid, pid]);
+    expect(await listSessions(dir)).toMatchObject([{ name: "cold", pid }]);
+    await expect(
+      callSession(
+        "cold",
+        "open",
+        { url: server.url.href },
+        { ...options, allowPrivateNetwork: false },
+      ),
+    ).rejects.toMatchObject({ code: "SESSION_CONFIG_MISMATCH" });
+  } finally {
+    await stopSession("cold", dir);
+    server.stop(true);
+    expect(existsSync(lock)).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15000);
 
 test("Browse daemon supports warm RPC, stale socket cleanup, and auto-idle shutdown", async () => {
   // Plant a stale socket + meta file and verify listSessions cleans it up.
@@ -617,7 +694,11 @@ test("daemon answers ping and lists sessions during a slow open while snapshot w
       });
     },
   });
-  const options = { sessionDir: tempDir, allowPrivateNetwork: true };
+  const options = {
+    sessionDir: tempDir,
+    allowPrivateNetwork: true,
+    idleTimeoutSec: 1,
+  };
   try {
     const opening = callSession(
       "busy",
@@ -633,6 +714,14 @@ test("daemon answers ping and lists sessions during a slow open while snapshot w
     };
     expect(ping.pong).toBe(true);
     expect(performance.now() - start).toBeLessThan(400);
+    await expect(
+      callSession(
+        "busy",
+        "eval",
+        { expression: "window.late=true", timeoutMs: 75 },
+        options,
+      ),
+    ).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
     expect(await listSessions(tempDir)).toMatchObject([
       { name: "busy", pid: ping.pid },
     ]);

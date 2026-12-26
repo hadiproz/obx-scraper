@@ -178,7 +178,8 @@ export function createRuntime(config: RuntimeConfig = {}) {
         const options = {
           ...request,
           cooldowns,
-          format: needsHtml ? ("json" as const) : request.format,
+          preferHtml: needsHtml || request.preferHtml,
+          structuredExtraction: needsHtml,
           allowPrivateNetwork: config.allowPrivateNetwork,
           probeMarkdownSiblings: needsHtml
             ? false
@@ -222,22 +223,43 @@ export function createRuntime(config: RuntimeConfig = {}) {
           }
         }
         deadline.assertNotExpired();
-        if (!("escalate" in result)) {
-          const source = result;
-          return finish(
-            outcome(
-              request.url,
-              start,
-              actions,
-              warnings,
-              await deadline.run(() => project(source, request)),
-              undefined,
-              !!request.redactPII,
-            ),
-          );
+        const source = "escalate" in result ? result.candidate : result;
+        if (source) {
+          const page = await deadline
+            .run(() => project(source, request))
+            .catch((error) => {
+              if (
+                "escalate" in result &&
+                error instanceof ObxError &&
+                error.code === "SELECTOR_MISS"
+              )
+                return;
+              throw error;
+            });
+          if (
+            page &&
+            (!("escalate" in result) ||
+              ((!request.schema || page.quality.state === "ok") &&
+                (!request.includeTables || page.tables?.length) &&
+                (!request.includeMicrodata || page.microdata?.items.length) &&
+                (request.contentSelector === undefined || page.text.trim())))
+          )
+            return finish(
+              outcome(
+                request.url,
+                start,
+                actions,
+                warnings,
+                page,
+                undefined,
+                !!request.redactPII,
+              ),
+            );
         }
-        warnings.push(result.reason);
-        escalatedMeta = { status: result.status, finalUrl: result.finalUrl };
+        if ("escalate" in result) {
+          warnings.push(result.reason);
+          escalatedMeta = { status: result.status, finalUrl: result.finalUrl };
+        }
       }
       attemptedBrowser = true;
       const lease = await open(request, deadline, actions, recordId, true);

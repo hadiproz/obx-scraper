@@ -9,6 +9,7 @@ export interface QualityInput {
     | "metadata"
     | "media";
   transportBytes?: number | null;
+  scopedBytes?: number;
   documentBytes?: number | null;
   markdown?: string;
   text?: string;
@@ -73,7 +74,7 @@ export function evaluateQuality(input: QualityInput) {
   } else {
     if (
       (input.http || stage === "static-html") &&
-      isThinShell(transportBytes, prose.length)
+      isThinShell(input.scopedBytes ?? transportBytes, prose.length)
     )
       return result("partial", "THIN_SHELL");
     if (
