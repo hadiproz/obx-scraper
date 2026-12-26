@@ -1,4 +1,11 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -33,6 +40,8 @@ import {
 } from "../targets/observe";
 import { observeOpenShadow, type ShadowCoverage } from "../targets/shadow";
 import type { SanitizeMode } from "../content/sanitize";
+import { redactUrlPII } from "../content/projections";
+import { annotatePng, type AnnotationBox } from "./annotate";
 import { MAX_TELEMETRY, validateSteps } from "./contract";
 import {
   capSnapshotRefs,
@@ -138,6 +147,7 @@ export interface BrowseTabInfo {
 }
 
 export interface ReconRequest {
+  seq: number;
   url: string;
   method: string;
   resourceType: string;
@@ -147,14 +157,25 @@ export interface ReconRequest {
 }
 
 export interface ReconConsole {
+  seq: number;
   type: string;
   text: string;
   ts: number;
 }
 
 export interface ReconError {
+  seq: number;
   message: string;
   ts: number;
+}
+
+export interface BrowseReconOptions {
+  limit?: number;
+  view?: "all" | "network" | "console" | "errors";
+  since?: number;
+  clear?: boolean;
+  type?: string;
+  status?: string;
 }
 
 export interface BrowseReconResult {
@@ -163,6 +184,8 @@ export interface BrowseReconResult {
   apiEndpoints: ReconRequest[];
   console: ReconConsole[];
   errors: ReconError[];
+  nextCursor: number;
+  evicted: { requests: number; console: number; errors: number };
 }
 
 export interface BrowseShotOptions {
@@ -171,6 +194,7 @@ export interface BrowseShotOptions {
   ref?: string;
   selector?: string;
   pdf?: boolean;
+  annotate?: boolean;
   timeoutMs?: number;
 }
 
@@ -178,12 +202,24 @@ export interface BrowseShotResult {
   path: string;
   bytes: number;
   format: "png" | "pdf";
+  annotated?: boolean;
+  boxesDrawn?: number;
+  boxesSkipped?: number;
 }
 
 export interface BrowseStateSaveResult {
   path: string;
+  mode: "native" | "fallback";
   cookies: number;
   origins: number;
+  skippedOrigins: number;
+}
+
+export interface BrowseStateInfoResult {
+  path: string;
+  cookies: number;
+  origins: number;
+  totalLocalStorageKeys: number;
 }
 
 interface StoredStorageState {
@@ -198,6 +234,8 @@ interface PageTelemetry {
   requests: ReconRequest[];
   console: ReconConsole[];
   errors: ReconError[];
+  evicted: { requests: number; console: number; errors: number };
+  seq: number;
   byRequest: WeakMap<Request, ReconRequest>;
   detach: () => void;
 }
@@ -241,7 +279,7 @@ export type BrowseStep =
     }
   | ({ kind: "wait" } & BrowseWaitOptions)
   | { kind: "eval"; expression: string; timeoutMs?: number }
-  | { kind: "recon"; limit?: number };
+  | ({ kind: "recon" } & BrowseReconOptions);
 
 const STATIC_ASSET_RE =
   /\.(?:js|mjs|cjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|map)(?:$|\?)/i;
@@ -294,9 +332,59 @@ function toJsonSafe(
   }
 }
 
-function pushBounded<T>(list: T[], item: T) {
+function pushBounded<T>(list: T[], item: T): number {
   list.push(item);
-  if (list.length > MAX_TELEMETRY) list.splice(0, list.length - MAX_TELEMETRY);
+  if (list.length > MAX_TELEMETRY) {
+    const drop = list.length - MAX_TELEMETRY;
+    list.splice(0, drop);
+    return drop;
+  }
+  return 0;
+}
+
+function matchesStatusFilter(status: number | null, filter?: string): boolean {
+  if (!filter) return true;
+  if (status === null) return false;
+  const f = filter.trim().toLowerCase();
+  if (/^[1-5]xx$/.test(f)) {
+    return Math.floor(status / 100) === Number(f[0]);
+  }
+  const exact = Number(f);
+  return Number.isInteger(exact) && status === exact;
+}
+
+export function inspectStateFile(path: string): BrowseStateInfoResult {
+  if (!path.trim())
+    throw new ObxError("INVALID_OPTION", "Expected storage state file path");
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    throw new ObxError(
+      "INVALID_OPTION",
+      `Cannot read storage state file: ${path}`,
+    );
+  }
+  let parsed: StoredStorageState;
+  try {
+    parsed = JSON.parse(raw) as StoredStorageState;
+  } catch {
+    throw new ObxError("INVALID_OPTION", `Invalid storage state JSON: ${path}`);
+  }
+  const cookies = Array.isArray(parsed.cookies) ? parsed.cookies.length : 0;
+  const origins = Array.isArray(parsed.origins) ? parsed.origins : [];
+  let totalLocalStorageKeys = 0;
+  for (const origin of origins) {
+    if (Array.isArray(origin?.localStorage)) {
+      totalLocalStorageKeys += origin.localStorage.length;
+    }
+  }
+  return {
+    path,
+    cookies,
+    origins: origins.length,
+    totalLocalStorageKeys,
+  };
 }
 
 function isApiEndpoint(req: ReconRequest) {
@@ -434,8 +522,18 @@ export class BrowseSession {
     const requests: ReconRequest[] = [];
     const consoleLogs: ReconConsole[] = [];
     const errors: ReconError[] = [];
+    const evicted = { requests: 0, console: 0, errors: 0 };
     const byRequest = new WeakMap<Request, ReconRequest>();
     let navigation: Request | undefined;
+    const telemetry: PageTelemetry = {
+      requests,
+      console: consoleLogs,
+      errors,
+      evicted,
+      seq: 0,
+      byRequest,
+      detach: () => {},
+    };
     function mainNavigation(req: Request) {
       try {
         return req.isNavigationRequest() && req.frame() === page.mainFrame();
@@ -447,7 +545,8 @@ export class BrowseSession {
     const onRequest = (req: Request) => {
       if (mainNavigation(req)) navigation = req;
       const entry: ReconRequest = {
-        url: req.url(),
+        seq: ++telemetry.seq,
+        url: redactUrlPII(req.url()),
         method: req.method(),
         resourceType: req.resourceType(),
         status: null,
@@ -455,7 +554,7 @@ export class BrowseSession {
         ts: Date.now(),
       };
       byRequest.set(req, entry);
-      pushBounded(requests, entry);
+      evicted.requests += pushBounded(requests, entry);
     };
     const onResponse = (res: Response) => {
       const entry = byRequest.get(res.request());
@@ -468,14 +567,16 @@ export class BrowseSession {
         this.statusByPage.set(page, res.status());
     };
     const onConsole = (msg: ConsoleMessage) => {
-      pushBounded(consoleLogs, {
+      evicted.console += pushBounded(consoleLogs, {
+        seq: ++telemetry.seq,
         type: msg.type(),
         text: msg.text(),
         ts: Date.now(),
       });
     };
     const onPageError = (err: Error) => {
-      pushBounded(errors, {
+      evicted.errors += pushBounded(errors, {
+        seq: ++telemetry.seq,
         message: err.message || String(err),
         ts: Date.now(),
       });
@@ -486,17 +587,11 @@ export class BrowseSession {
     page.on("console", onConsole);
     page.on("pageerror", onPageError);
 
-    const telemetry: PageTelemetry = {
-      requests,
-      console: consoleLogs,
-      errors,
-      byRequest,
-      detach: () => {
-        page.off("request", onRequest);
-        page.off("response", onResponse);
-        page.off("console", onConsole);
-        page.off("pageerror", onPageError);
-      },
+    telemetry.detach = () => {
+      page.off("request", onRequest);
+      page.off("response", onResponse);
+      page.off("console", onConsole);
+      page.off("pageerror", onPageError);
     };
     this.telemetryByPage.set(page, telemetry);
     return telemetry;
@@ -504,7 +599,6 @@ export class BrowseSession {
 
   private async applyInitialStorageState(page: Page, deadline: Deadline) {
     if (this.stateApplied || !this.initialStorageState) return;
-    this.stateApplied = true;
     const context = page.context();
     const { cookies, origins } = this.initialStorageState;
     if (cookies?.length) {
@@ -535,6 +629,7 @@ export class BrowseSession {
         );
       }
     }
+    this.stateApplied = true;
   }
 
   private async createManagedPage(deadline: Deadline): Promise<Page> {
@@ -1886,7 +1981,7 @@ export class BrowseSession {
     );
   }
 
-  async recon(options: { limit?: number } = {}): Promise<BrowseReconResult> {
+  async recon(options: BrowseReconOptions = {}): Promise<BrowseReconResult> {
     const page = this.activePage();
     const limit = options.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TELEMETRY) {
@@ -1895,17 +1990,56 @@ export class BrowseSession {
         `limit must be an integer between 1 and ${MAX_TELEMETRY}`,
       );
     }
+    const view = options.view ?? "all";
+    const since = options.since ?? 0;
+    const typeFilter = options.type?.trim().toLowerCase();
+    const statusFilter = options.status?.trim();
     const telemetry = this.telemetryByPage.get(page);
-    const requests = (telemetry?.requests ?? []).slice(-limit);
-    const apiEndpoints = requests.filter(isApiEndpoint);
-    const consoleLogs = (telemetry?.console ?? []).slice(-limit);
-    const errors = (telemetry?.errors ?? []).slice(-limit);
+
+    const rawRequests = telemetry?.requests ?? [];
+    const rawConsole = telemetry?.console ?? [];
+    const rawErrors = telemetry?.errors ?? [];
+    const evicted = telemetry
+      ? { ...telemetry.evicted }
+      : { requests: 0, console: 0, errors: 0 };
+    const nextCursor = telemetry?.seq ?? 0;
+
+    // Filter BEFORE limiting.
+    const filteredRequests =
+      view === "all" || view === "network"
+        ? rawRequests
+            .filter(
+              (r) =>
+                r.seq > since &&
+                (!typeFilter || r.resourceType.toLowerCase() === typeFilter) &&
+                matchesStatusFilter(r.status, statusFilter),
+            )
+            .slice(-limit)
+        : [];
+    const apiEndpoints = filteredRequests.filter(isApiEndpoint);
+    const filteredConsole =
+      view === "all" || view === "console"
+        ? rawConsole.filter((c) => c.seq > since).slice(-limit)
+        : [];
+    const filteredErrors =
+      view === "all" || view === "errors"
+        ? rawErrors.filter((e) => e.seq > since).slice(-limit)
+        : [];
+
+    if (options.clear && telemetry) {
+      telemetry.requests.length = 0;
+      telemetry.console.length = 0;
+      telemetry.errors.length = 0;
+    }
+
     return {
-      url: page.url(),
-      requests,
+      url: redactUrlPII(page.url()),
+      requests: filteredRequests,
       apiEndpoints,
-      console: consoleLogs,
-      errors,
+      console: filteredConsole,
+      errors: filteredErrors,
+      nextCursor,
+      evicted,
     };
   }
 
@@ -1925,6 +2059,12 @@ export class BrowseSession {
         "Element capture cannot combine with --full-page or --pdf",
       );
     }
+    if (options.annotate && (options.pdf || options.ref || options.selector)) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Cannot combine --annotate with --pdf, --ref, or --selector",
+      );
+    }
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
     const format: "png" | "pdf" = options.pdf ? "pdf" : "png";
@@ -1936,6 +2076,9 @@ export class BrowseSession {
       );
 
     let bytes: Uint8Array;
+    let boxesDrawn: number | undefined;
+    let boxesSkipped: number | undefined;
+
     if (options.pdf) {
       bytes = new Uint8Array(
         await deadline.run(() => page.pdf({ printBackground: true })),
@@ -1961,6 +2104,53 @@ export class BrowseSession {
             .screenshot({ type: "png", timeout: deadline.timeout() }),
         ),
       );
+    } else if (options.annotate) {
+      const existingRefs = this.pageRefs(page);
+      if (!existingRefs.size) {
+        await this.snapshot({
+          interactiveOnly: true,
+          timeout: deadline.timeout(),
+        });
+      }
+      const currentRefs = [...this.pageRefs(page).values()].filter(
+        (r) => !r.readOnly && !r.frameIndex && !r.shadow,
+      );
+      const boxes: AnnotationBox[] = [];
+      for (const entry of currentRefs.slice(0, 64)) {
+        const handle = this.nodes.get(entry);
+        const box = handle
+          ? await deadline.run(() => handle.boundingBox()).catch(() => null)
+          : await deadline
+              .run(() =>
+                byRole(page, entry.role, entry.name, { scope: entry.scope })
+                  .nth(entry.nth)
+                  .boundingBox({ timeout: Math.min(300, deadline.timeout()) }),
+              )
+              .catch(() => null);
+        if (box) {
+          boxes.push({
+            label: entry.ref,
+            x: box.x,
+            y: box.y,
+            width: box.width,
+            height: box.height,
+          });
+        }
+      }
+      const rawPng = new Uint8Array(
+        await deadline.run(() =>
+          page.screenshot({
+            type: "png",
+            fullPage: Boolean(options.fullPage),
+            timeout: deadline.timeout(),
+          }),
+        ),
+      );
+      const viewport = options.fullPage ? null : page.viewportSize();
+      const annotated = await annotatePng(rawPng, boxes, viewport);
+      bytes = annotated.bytes;
+      boxesDrawn = annotated.boxesDrawn;
+      boxesSkipped = annotated.boxesSkipped;
     } else {
       bytes = new Uint8Array(
         await deadline.run(() =>
@@ -1974,7 +2164,14 @@ export class BrowseSession {
     }
 
     await Bun.write(outPath, bytes, { createPath: true });
-    return { path: outPath, bytes: bytes.length, format };
+    return {
+      path: outPath,
+      bytes: bytes.length,
+      format,
+      ...(options.annotate
+        ? { annotated: true, boxesDrawn, boxesSkipped }
+        : {}),
+    };
   }
 
   async stateSave(
@@ -1983,8 +2180,23 @@ export class BrowseSession {
   ): Promise<BrowseStateSaveResult> {
     if (!path.trim())
       throw new ObxError("INVALID_OPTION", "Expected output path for state");
+    try {
+      if (lstatSync(path).isSymbolicLink()) {
+        throw new ObxError(
+          "INVALID_OPTION",
+          `Refusing to write storage state through symlink: ${path}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof ObxError) throw err;
+      // File does not exist yet — safe to create.
+    }
+
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
+    let mode: "native" | "fallback" = "native";
+    let skippedOrigins = 0;
+
     const storage: StoredStorageState = await deadline.run(async () => {
       try {
         return await page.context().storageState();
@@ -1996,6 +2208,7 @@ export class BrowseSession {
           )
         )
           throw err;
+        mode = "fallback";
         const cookies = await page.context().cookies();
         const originMap = new Map<
           string,
@@ -2003,7 +2216,10 @@ export class BrowseSession {
         >();
         for (const p of this.pages) {
           const parsed = URL.parse(p.url());
-          if (!parsed || !/^https?:$/.test(parsed.protocol)) continue;
+          if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+            skippedOrigins++;
+            continue;
+          }
           if (originMap.has(parsed.origin)) continue;
           try {
             const entries = await p.evaluate(() => {
@@ -2017,7 +2233,7 @@ export class BrowseSession {
             });
             originMap.set(parsed.origin, entries);
           } catch {
-            // Skip inaccessible/navigating pages.
+            skippedOrigins++;
           }
         }
         return {
@@ -2029,14 +2245,33 @@ export class BrowseSession {
         };
       }
     });
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify(storage, null, 2) + "\n", {
-      mode: 0o600,
-    });
+
+    const dir = dirname(path);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = join(
+      dir,
+      `.obx-state-${process.pid}-${crypto.randomUUID()}.tmp`,
+    );
+    try {
+      writeFileSync(tmpPath, JSON.stringify(storage, null, 2) + "\n", {
+        mode: 0o600,
+      });
+      renameSync(tmpPath, path);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw err;
+    }
+
     return {
       path,
+      mode,
       cookies: (storage.cookies ?? []).length,
       origins: (storage.origins ?? []).length,
+      skippedOrigins,
     };
   }
 
@@ -2146,7 +2381,7 @@ export class BrowseSession {
             });
             break;
           case "recon":
-            result = await this.recon({ limit: step.limit });
+            result = await this.recon(step);
             break;
           default:
             throw new ObxError(

@@ -1,5 +1,6 @@
 import {
   callSession as rpc,
+  inspectStateFile,
   validateCommand,
   validateLaunch,
   validateSteps,
@@ -74,7 +75,12 @@ const browseFlags = {
   "text-gone": str,
   url: str,
   limit: str,
+  view: str,
+  clear: bool,
+  type: str,
+  status: str,
   "full-page": bool,
+  annotate: bool,
   ref: str,
   pdf: bool,
   state: str,
@@ -108,8 +114,8 @@ const commandFlags: Record<string, string[]> = {
     "tables",
     "microdata",
   ],
-  shot: ["full-page", "selector", "pdf", "ref"],
-  recon: ["limit"],
+  shot: ["full-page", "annotate", "selector", "pdf", "ref"],
+  recon: ["limit", "view", "since", "clear", "type", "status"],
   click: ["force", "no-heal"],
   fill: ["no-heal"],
   type: ["delay"],
@@ -451,12 +457,19 @@ export async function run(args: string[]) {
     case "recon": {
       if (rest.length) usage("obx browse recon takes no positional arguments");
       const limit = number(f.limit, "limit", 1);
+      const since = number(f.since, "since", 0);
+      const view = choice(f.view, ["all", "network", "console", "errors"]);
       const data = (await callSession(session, "recon", {
         limit,
+        view,
+        since,
+        clear: f.clear ? true : undefined,
+        type: f.type,
+        status: f.status,
       })) as BrowseReconResult;
       const lines = [
         `URL: ${data.url}`,
-        `Requests: ${data.requests.length} (API endpoints: ${data.apiEndpoints.length})`,
+        `Requests: ${data.requests.length} (API endpoints: ${data.apiEndpoints.length}, nextCursor: ${data.nextCursor})`,
         ...data.apiEndpoints.map(
           (r) =>
             `  API ${r.method} ${r.status ?? "-"} ${r.url}${r.contentType ? ` (${r.contentType})` : ""}`,
@@ -471,9 +484,12 @@ export async function run(args: string[]) {
       if (f.ref && f.selector) usage("Conflicting --ref and --selector flags");
       if ((f.ref || f.selector) && (f["full-page"] || f.pdf))
         usage("Element capture cannot combine with --full-page or --pdf");
+      if (f.annotate && (f.pdf || f.ref || f.selector))
+        usage("Cannot combine --annotate with --pdf, --ref, or --selector");
       const data = (await callSession(session, "shot", {
         path: f.out,
         fullPage: Boolean(f["full-page"]),
+        annotate: f.annotate ? true : undefined,
         ref: f.ref,
         selector: f.selector,
         pdf: Boolean(f.pdf),
@@ -482,21 +498,30 @@ export async function run(args: string[]) {
       return {
         data,
         binary: true,
-        text: `Saved ${data.format.toUpperCase()} (${data.bytes} bytes) to ${data.path}`,
+        text: data.annotated
+          ? `Saved annotated PNG (${data.bytes} bytes, ${data.boxesDrawn} boxes) to ${data.path}`
+          : `Saved ${data.format.toUpperCase()} (${data.bytes} bytes) to ${data.path}`,
       };
     }
 
     case "state": {
       const [action, targetPath] = rest;
+      if (action === "info" && rest.length === 2 && targetPath.trim()) {
+        const data = inspectStateFile(targetPath);
+        return {
+          data,
+          text: `${data.path}: ${data.cookies} cookies, ${data.origins} origins, ${data.totalLocalStorageKeys} localStorage keys`,
+        };
+      }
       if (action !== "save" || rest.length !== 2 || !targetPath.trim())
-        usage("Expected: obx browse state save <path>");
+        usage("Expected: obx browse state save <path> | state info <path>");
       const data = (await callSession(session, "stateSave", {
         path: targetPath,
         timeoutMs,
       })) as BrowseStateSaveResult;
       return {
         data,
-        text: `Saved storage state (${data.cookies} cookies, ${data.origins} origins) to ${data.path}`,
+        text: `Saved storage state (${data.mode}, ${data.cookies} cookies, ${data.origins} origins) to ${data.path}`,
       };
     }
 

@@ -95,6 +95,7 @@ export {
 } from "./engine/semantics";
 export {
   BrowseSession,
+  inspectStateFile,
   type BrowseSessionOptions,
   type BrowseRef,
   type BrowseSnapshotOptions,
@@ -107,12 +108,20 @@ export {
   type ReconRequest,
   type ReconConsole,
   type ReconError,
+  type BrowseReconOptions,
   type BrowseReconResult,
   type BrowseShotOptions,
   type BrowseShotResult,
   type BrowseStateSaveResult,
+  type BrowseStateInfoResult,
   type BrowseStep,
 } from "./browse/session";
+export { decodePng, encodePng, crc32, type PngImage } from "./engine/png";
+export {
+  annotatePng,
+  type AnnotationBox,
+  type AnnotateResult,
+} from "./browse/annotate";
 export {
   callSession,
   listSessions,

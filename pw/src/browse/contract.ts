@@ -95,7 +95,14 @@ const steps = {
     timeout,
   },
   eval: { expression: text, timeoutMs: timeout },
-  recon: { limit: optional(integer(1, MAX_TELEMETRY)) },
+  recon: {
+    limit: optional(integer(1, MAX_TELEMETRY)),
+    view: choice("all", "network", "console", "errors"),
+    since: optional(integer(0)),
+    clear: bool,
+    type: optional(text),
+    status: optional(text),
+  },
 } satisfies Record<BrowseStep["kind"], Fields>;
 const commands: Record<string, Fields> = {
   ...steps,
@@ -109,6 +116,7 @@ const commands: Record<string, Fields> = {
     path: optional(text),
     fullPage: bool,
     pdf: bool,
+    annotate: bool,
     ref: optional(ref),
     selector: optional(text),
     timeoutMs: timeout,
@@ -181,8 +189,9 @@ export function validateCommand(
     invalid(`${label}: expected one wait condition`);
   if (
     method === "shot" &&
-    (params.ref || params.selector) &&
-    (params.fullPage || params.pdf || (params.ref && params.selector))
+    (((params.ref || params.selector) &&
+      (params.fullPage || params.pdf || (params.ref && params.selector))) ||
+      (params.annotate && (params.pdf || params.ref || params.selector)))
   )
     invalid("Conflicting shot options");
   if (method === "read" && params.stripDataUri && params.format === "rawHtml")

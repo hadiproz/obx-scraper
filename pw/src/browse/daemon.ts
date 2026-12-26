@@ -569,7 +569,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         return res;
       }
       case "recon":
-        return session.recon({ limit: params.limit as number | undefined });
+        return session.recon(params as Parameters<BrowseSession["recon"]>[0]);
       case "shot":
         return session.shot(params as Parameters<BrowseSession["shot"]>[0]);
       case "stateSave":
