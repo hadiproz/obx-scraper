@@ -1,4 +1,3 @@
-import type { Schema, Snapshot } from "@obx/core";
 import {
   bool,
   browser,
@@ -16,12 +15,17 @@ import {
 import { pageExit } from "../lib/exit";
 import { usage, writeOutput } from "../lib/out";
 import { pageData, present, stringify } from "../lib/present";
+import {
+  loadBaselineOption,
+  parseSchemaOption,
+} from "../lib/projection-options";
 
 const options = {
   ...display,
   ...browser,
   ...fetchOptions,
   "wait-until": str,
+  "content-selector": str,
   schema: str,
   tables: bool,
   microdata: bool,
@@ -34,25 +38,6 @@ const options = {
   inspect: bool,
 };
 export const help = optionHelp("obx get <url>", options);
-function schema(value: unknown): asserts value is Schema {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    !Object.keys(value).length
-  )
-    usage("Expected a schema object");
-  for (const field of Object.values(value)) {
-    if (!field || typeof field.selector !== "string" || !field.selector.trim())
-      usage("Expected a selector per field");
-    if (
-      field.type &&
-      !["text", "attr", "number", "boolean", "array"].includes(field.type)
-    )
-      usage("Invalid schema field type");
-    if (field.fields) schema(field.fields);
-  }
-}
 export async function run(args: string[]) {
   const { positionals, values: f } = parse(args, options);
   const url = single(positionals);
@@ -68,29 +53,8 @@ export async function run(args: string[]) {
     usage(
       "--wait-until requires browser mode and load, domcontentloaded, networkidle or commit",
     );
-  let fields: Schema | undefined, baseline: Snapshot | undefined;
-  if (f.schema) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(f.schema);
-    } catch {
-      usage("Invalid schema JSON");
-    }
-    schema(parsed);
-    fields = parsed;
-  }
-  if (f.diff) {
-    const saved = await Bun.file(f.diff)
-      .json()
-      .catch(() => usage("Cannot read baseline JSON"));
-    if (
-      saved?.version !== 1 ||
-      typeof saved.contentHash !== "string" ||
-      !("data" in saved)
-    )
-      usage("Invalid baseline");
-    baseline = saved;
-  }
+  const fields = parseSchemaOption(f.schema);
+  const baseline = await loadBaselineOption(f.diff);
   const fmt = format(f.format);
   const sanitize = choice(f.sanitize, ["off", "mark", "strip"]);
   if (f["strip-data-uri"] && fmt === "rawHtml")
@@ -101,6 +65,7 @@ export async function run(args: string[]) {
       waitUntil,
       format: fmt,
       onlyMainContent: !f.full,
+      contentSelector: f["content-selector"],
       query: f.query,
       schema: fields,
       baseline,

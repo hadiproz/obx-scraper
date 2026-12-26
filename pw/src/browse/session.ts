@@ -20,6 +20,8 @@ import { assertMainFrame, byRole, type Role } from "../engine/semantics";
 import { Deadline, ObxError } from "../runtime/deadline";
 import { project, type PageRead } from "../runtime/project";
 import type { ScrapeRequest } from "../runtime/request";
+import type { Schema } from "../content/structured";
+import type { Snapshot } from "../content/diff";
 import { StateDatabase } from "../state/database";
 import { lookupHint, saveHint } from "../state/hints";
 import { attributes, fingerprint, matches } from "../targets/fingerprint";
@@ -101,6 +103,9 @@ export interface BrowseReadOptions {
   full?: boolean;
   redactPII?: boolean;
   format?: ScrapeRequest["format"];
+  contentSelector?: string;
+  schema?: Schema;
+  baseline?: Snapshot;
   tables?: boolean;
   microdata?: boolean;
   stripDataUri?: boolean;
@@ -124,9 +129,11 @@ export interface BrowseActionOptions {
 }
 
 export interface BrowseTabInfo {
+  id: string;
   index: number;
   url: string;
   title: string;
+  status: number | null;
   active: boolean;
 }
 
@@ -197,6 +204,9 @@ interface PageTelemetry {
 
 export type BrowseStep =
   | { kind: "open"; url: string; timeoutMs?: number; warmup?: boolean }
+  | { kind: "back"; timeoutMs?: number }
+  | { kind: "forward"; timeoutMs?: number }
+  | { kind: "reload"; timeoutMs?: number }
   | ({ kind: "snapshot" } & BrowseSnapshotOptions)
   | ({ kind: "read" } & BrowseReadOptions)
   | ({ kind: "click"; target: string } & BrowseActionOptions)
@@ -204,13 +214,29 @@ export type BrowseStep =
       BrowseActionOptions,
       "force"
     >)
+  | {
+      kind: "type";
+      target: string;
+      text: string;
+      delay?: number;
+      timeoutMs?: number;
+    }
+  | { kind: "check"; target: string; timeoutMs?: number }
+  | { kind: "uncheck"; target: string; timeoutMs?: number }
   | { kind: "press"; target: string; key: string; timeoutMs?: number }
-  | { kind: "select"; target: string; value: string; timeoutMs?: number }
+  | {
+      kind: "select";
+      target: string;
+      value: string;
+      byLabel?: boolean;
+      timeoutMs?: number;
+    }
   | { kind: "hover"; target: string; timeoutMs?: number }
   | {
       kind: "scroll";
-      direction?: "up" | "down";
+      direction?: "up" | "down" | "left" | "right";
       amount?: number;
+      target?: string;
       timeoutMs?: number;
     }
   | ({ kind: "wait" } & BrowseWaitOptions)
@@ -353,6 +379,12 @@ export class BrowseSession {
     Page,
     Map<number, SnapshotBaseline<BrowseSnapshotResult["refs"][number]>>
   >();
+  private readonly tabIdByPage = new WeakMap<Page, string>();
+  private readonly historyByPage = new WeakMap<
+    Page,
+    { entries: string[]; index: number }
+  >();
+  private tabSequence = 0;
   private refSequence = 0;
   private readonly nodes = new WeakMap<BrowseRef, ElementHandle>();
   private readonly statusByPage = new WeakMap<Page, number | null>();
@@ -520,12 +552,34 @@ export class BrowseSession {
     };
     await deadline.run(() => page.route("**/*", guard));
     this.attachTelemetry(page);
+    const tabId = "t" + ++this.tabSequence;
+    this.tabIdByPage.set(page, tabId);
+    this.historyByPage.set(page, { entries: [], index: -1 });
     this.refsByPage.set(page, new Map());
     this.statusByPage.set(page, null);
     this.pages.push(page);
     this.releases.set(page, release);
     this.guards.set(page, guard);
     this.activeIndex = this.pages.length - 1;
+    page.on("close", () => {
+      const idx = this.pages.indexOf(page);
+      if (idx !== -1) {
+        this.pages.splice(idx, 1);
+        if (this.activeIndex >= this.pages.length) {
+          this.activeIndex = Math.max(0, this.pages.length - 1);
+        } else if (idx < this.activeIndex) {
+          this.activeIndex--;
+        }
+      }
+      this.telemetryByPage.get(page)?.detach();
+      this.telemetryByPage.delete(page);
+      this.disposeRefs(this.pageRefs(page));
+      this.refsByPage.delete(page);
+      this.statusByPage.delete(page);
+      this.baselinesByPage.delete(page);
+      this.guards.delete(page);
+      this.releases.delete(page);
+    });
     return page;
   }
 
@@ -630,6 +684,11 @@ export class BrowseSession {
       this.statusByPage.set(page, retry?.status() ?? null);
     }
     validateUrl(page.url(), this.allowPrivate);
+    const hist = this.historyByPage.get(page) ?? { entries: [], index: -1 };
+    hist.entries.splice(hist.index + 1);
+    hist.entries.push(page.url());
+    hist.index = hist.entries.length - 1;
+    this.historyByPage.set(page, hist);
     this.disposeRefs(this.pageRefs(page));
     const title = await deadline.run(() => page.title());
     return {
@@ -648,6 +707,113 @@ export class BrowseSession {
     return this.navigatePage(page, input, deadline, options.warmup !== false);
   }
 
+  async back(options: { timeoutMs?: number } = {}) {
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const hist = this.historyByPage.get(page) ?? { entries: [], index: -1 };
+    if (hist.index <= 0) {
+      const title = await deadline.run(() => page.title());
+      return {
+        ok: true as const,
+        navigated: false,
+        url: page.url(),
+        title,
+      };
+    }
+    const targetUrl = hist.entries[hist.index - 1];
+    const url = validateUrl(targetUrl, this.allowPrivate);
+    await resolveTarget(url, this.allowPrivate, deadline);
+    const response = await deadline.run(() =>
+      page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+    );
+    hist.index -= 1;
+    const status = response?.status() ?? null;
+    this.statusByPage.set(page, status);
+    validateUrl(page.url(), this.allowPrivate);
+    this.disposeRefs(this.pageRefs(page));
+    const title = await deadline.run(() => page.title());
+    return {
+      ok: true as const,
+      navigated: true,
+      url: page.url(),
+      title,
+      status,
+    };
+  }
+
+  async forward(options: { timeoutMs?: number } = {}) {
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const hist = this.historyByPage.get(page) ?? { entries: [], index: -1 };
+    if (hist.index + 1 >= hist.entries.length) {
+      const title = await deadline.run(() => page.title());
+      return {
+        ok: true as const,
+        navigated: false,
+        url: page.url(),
+        title,
+      };
+    }
+    const targetUrl = hist.entries[hist.index + 1];
+    const url = validateUrl(targetUrl, this.allowPrivate);
+    await resolveTarget(url, this.allowPrivate, deadline);
+    const response = await deadline.run(() =>
+      page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+    );
+    hist.index += 1;
+    const status = response?.status() ?? null;
+    this.statusByPage.set(page, status);
+    validateUrl(page.url(), this.allowPrivate);
+    this.disposeRefs(this.pageRefs(page));
+    const title = await deadline.run(() => page.title());
+    return {
+      ok: true as const,
+      navigated: true,
+      url: page.url(),
+      title,
+      status,
+    };
+  }
+
+  async reload(options: { timeoutMs?: number } = {}) {
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const response = await deadline.run(() =>
+      page.reload({ timeout: deadline.timeout(), waitUntil: "load" }),
+    );
+    const status = response?.status() ?? null;
+    this.statusByPage.set(page, status);
+    validateUrl(page.url(), this.allowPrivate);
+    this.disposeRefs(this.pageRefs(page));
+    const title = await deadline.run(() => page.title());
+    return {
+      ok: true as const,
+      navigated: true,
+      url: page.url(),
+      title,
+      status,
+    };
+  }
+
+  private resolveTabIndex(indexOrId: number | string): number {
+    if (typeof indexOrId === "string" && /^t[1-9]\d*$/.test(indexOrId)) {
+      const idx = this.pages.findIndex(
+        (p) => !p.isClosed() && this.tabIdByPage.get(p) === indexOrId,
+      );
+      if (idx === -1)
+        throw new ObxError("INVALID_OPTION", `Unknown tab ID "${indexOrId}"`);
+      return idx;
+    }
+    const num = typeof indexOrId === "number" ? indexOrId : Number(indexOrId);
+    if (!Number.isInteger(num) || num < 0 || num >= this.pages.length) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        `Tab index ${indexOrId} out of range (0..${Math.max(0, this.pages.length - 1)})`,
+      );
+    }
+    return num;
+  }
+
   async tabsList(): Promise<{ activeIndex: number; tabs: BrowseTabInfo[] }> {
     this.assertOpen();
     const tabs: BrowseTabInfo[] = [];
@@ -656,9 +822,11 @@ export class BrowseSession {
       if (page.isClosed()) continue;
       const title = await page.title().catch(() => "");
       tabs.push({
+        id: this.tabIdByPage.get(page) ?? `t${i + 1}`,
         index: i,
         url: page.url(),
         title,
+        status: this.statusByPage.get(page) ?? null,
         active: i === this.activeIndex,
       });
     }
@@ -669,6 +837,7 @@ export class BrowseSession {
     url?: string,
     options: { timeoutMs?: number } = {},
   ): Promise<{
+    id: string;
     index: number;
     url: string;
     title: string;
@@ -676,11 +845,13 @@ export class BrowseSession {
   }> {
     const deadline = this.budget(options.timeoutMs);
     const page = await this.createManagedPage(deadline);
+    const id = this.tabIdByPage.get(page) ?? `t${this.tabSequence}`;
     if (url) {
       const nav = await this.navigatePage(page, url, deadline, false);
-      return { index: this.activeIndex, ...nav };
+      return { id, index: this.activeIndex, ...nav };
     }
     return {
+      id,
       index: this.activeIndex,
       url: page.url(),
       title: "",
@@ -688,37 +859,35 @@ export class BrowseSession {
     };
   }
 
-  async tabsSwitch(index: number) {
+  async tabsSwitch(indexOrId: number | string) {
     this.assertOpen();
-    if (!Number.isInteger(index) || index < 0 || index >= this.pages.length) {
-      throw new ObxError(
-        "INVALID_OPTION",
-        `Tab index ${index} out of range (0..${Math.max(0, this.pages.length - 1)})`,
-      );
-    }
+    const index = this.resolveTabIndex(indexOrId);
     const page = this.pages[index];
     if (page.isClosed())
-      throw new ObxError("INVALID_OPTION", `Tab ${index} is already closed`);
+      throw new ObxError(
+        "INVALID_OPTION",
+        `Tab ${indexOrId} is already closed`,
+      );
     this.activeIndex = index;
     const title = await page.title().catch(() => "");
-    return { index, url: page.url(), title };
+    return {
+      id: this.tabIdByPage.get(page) ?? `t${index + 1}`,
+      index,
+      url: page.url(),
+      title,
+    };
   }
 
-  async tabsClose(index?: number) {
+  async tabsClose(indexOrId?: number | string) {
     this.assertOpen();
     if (!this.pages.length)
       throw new ObxError("NO_ACTIVE_PAGE", "No tabs open");
-    const targetIdx = index ?? this.activeIndex;
-    if (
-      !Number.isInteger(targetIdx) ||
-      targetIdx < 0 ||
-      targetIdx >= this.pages.length
-    ) {
-      throw new ObxError(
-        "INVALID_OPTION",
-        `Tab index ${targetIdx} out of range (0..${this.pages.length - 1})`,
-      );
-    }
+    const targetIdx =
+      indexOrId === undefined
+        ? this.activeIndex
+        : this.resolveTabIndex(indexOrId);
+    const closedId =
+      this.tabIdByPage.get(this.pages[targetIdx]) ?? `t${targetIdx + 1}`;
     const [removed] = this.pages.splice(targetIdx, 1);
     await this.releaseManagedPage(removed);
     if (!this.pages.length) {
@@ -728,8 +897,11 @@ export class BrowseSession {
     } else if (targetIdx < this.activeIndex) {
       this.activeIndex--;
     }
+    const activePage = this.pages[this.activeIndex];
     return {
+      closedId,
       closedIndex: targetIdx,
+      activeId: activePage ? this.tabIdByPage.get(activePage) : undefined,
       activeIndex: this.activeIndex,
       remaining: this.pages.length,
     };
@@ -1091,7 +1263,7 @@ export class BrowseSession {
   private async runLocatorAction(
     target: string,
     kind: "click" | "fill" | "press" | "selectOption" | "hover",
-    payload: { value?: string; key?: string },
+    payload: { value?: string; key?: string; byLabel?: boolean },
     options: BrowseActionOptions = {},
   ) {
     const deadline = this.budget(options.timeoutMs);
@@ -1205,7 +1377,12 @@ export class BrowseSession {
               await handle.press(payload.key ?? "", opts);
               break;
             case "selectOption":
-              await handle.selectOption(payload.value ?? "", opts);
+              await handle.selectOption(
+                payload.byLabel
+                  ? { label: payload.value ?? "" }
+                  : (payload.value ?? ""),
+                opts,
+              );
               break;
           }
           if (hintKey && fp && !usedHint) saveHint(this.state, hintKey, fp);
@@ -1260,7 +1437,9 @@ export class BrowseSession {
                 ? {
                     kind: "selectOption" as const,
                     selector: target,
-                    value: payload.value ?? "",
+                    value: payload.byLabel
+                      ? { label: payload.value ?? "" }
+                      : (payload.value ?? ""),
                     timeoutMs: deadline.timeout(),
                   }
                 : { kind, selector: target, timeoutMs: strictClickTimeout };
@@ -1328,17 +1507,116 @@ export class BrowseSession {
   async select(
     target: string,
     value: string,
-    options: { timeoutMs?: number } = {},
+    options: { byLabel?: boolean; timeoutMs?: number } = {},
   ) {
     return {
       ...(await this.runLocatorAction(
         target,
         "selectOption",
-        { value },
+        { value, byLabel: options.byLabel },
         options,
       )),
       value,
     };
+  }
+
+  async type(
+    target: string,
+    text: string,
+    options: { delay?: number; timeoutMs?: number } = {},
+  ) {
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    if (/^@e\d+$/.test(target)) {
+      const { entry, locator } = this.resolveRef(page, target);
+      await deadline.run(async () => {
+        const opts = { timeout: deadline.timeout() };
+        const handle = await locator.elementHandle(opts);
+        try {
+          checkEpoch(page, entry.epoch);
+          await handle.click(opts);
+          await handle.type(text, {
+            delay: options.delay,
+            timeout: deadline.timeout(),
+          });
+        } finally {
+          await handle.dispose().catch(() => {});
+        }
+      });
+    } else {
+      assertMainFrame({ scope: target });
+      const locator = page.locator(target).first();
+      await deadline.run(async () => {
+        await locator.click({ timeout: deadline.timeout() });
+        await locator.pressSequentially(text, {
+          delay: options.delay,
+          timeout: deadline.timeout(),
+        });
+      });
+    }
+    const title = await deadline.run(() => page.title());
+    return {
+      ok: true as const,
+      target,
+      length: text.length,
+      url: page.url(),
+      title,
+    };
+  }
+
+  private async toggleChecked(
+    target: string,
+    desired: boolean,
+    options: { timeoutMs?: number } = {},
+  ) {
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    let before = false;
+    let after = false;
+    if (/^@e\d+$/.test(target)) {
+      const { entry, locator } = this.resolveRef(page, target);
+      await deadline.run(async () => {
+        const opts = { timeout: deadline.timeout() };
+        const handle = await locator.elementHandle(opts);
+        try {
+          checkEpoch(page, entry.epoch);
+          before = await handle.isChecked();
+          if (desired) await handle.check(opts);
+          else await handle.uncheck(opts);
+          after = await handle.isChecked();
+        } finally {
+          await handle.dispose().catch(() => {});
+        }
+      });
+    } else {
+      assertMainFrame({ scope: target });
+      const locator = page.locator(target).first();
+      await deadline.run(async () => {
+        const opts = { timeout: deadline.timeout() };
+        before = await locator.isChecked(opts);
+        if (desired) await locator.check(opts);
+        else await locator.uncheck(opts);
+        after = await locator.isChecked(opts);
+      });
+    }
+    const title = await deadline.run(() => page.title());
+    return {
+      ok: true as const,
+      target,
+      before,
+      after,
+      changed: before !== after,
+      url: page.url(),
+      title,
+    };
+  }
+
+  async check(target: string, options: { timeoutMs?: number } = {}) {
+    return this.toggleChecked(target, true, options);
+  }
+
+  async uncheck(target: string, options: { timeoutMs?: number } = {}) {
+    return this.toggleChecked(target, false, options);
   }
 
   async hover(target: string, options: { timeoutMs?: number } = {}) {
@@ -1346,19 +1624,146 @@ export class BrowseSession {
   }
 
   async scroll(
-    direction: "up" | "down" = "down",
+    direction: "up" | "down" | "left" | "right" = "down",
     amount = 600,
-    options: { timeoutMs?: number } = {},
+    options: { target?: string; timeoutMs?: number } = {},
   ) {
-    if (direction !== "up" && direction !== "down")
-      throw new ObxError("INVALID_OPTION", "direction must be 'up' or 'down'");
+    if (
+      direction !== "up" &&
+      direction !== "down" &&
+      direction !== "left" &&
+      direction !== "right"
+    )
+      throw new ObxError(
+        "INVALID_OPTION",
+        "direction must be 'up', 'down', 'left', or 'right'",
+      );
     if (!Number.isFinite(amount) || amount < 0)
       throw new ObxError("INVALID_OPTION", "amount must be non-negative");
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
-    const deltaY = direction === "up" ? -amount : amount;
-    await deadline.run(() => page.mouse.wheel(0, deltaY));
-    return { ok: true as const, direction, amount };
+    const reqX =
+      direction === "left" ? -amount : direction === "right" ? amount : 0;
+    const reqY =
+      direction === "up" ? -amount : direction === "down" ? amount : 0;
+
+    let targetHandle: ElementHandle | null = null;
+    if (options.target) {
+      if (/^@e\d+$/.test(options.target)) {
+        const { entry, locator } = this.resolveRef(page, options.target);
+        targetHandle = await deadline.run(() =>
+          locator.elementHandle({ timeout: deadline.timeout() }),
+        );
+        checkEpoch(page, entry.epoch);
+      } else {
+        assertMainFrame({ scope: options.target });
+        targetHandle = await deadline.run(() =>
+          page
+            .locator(options.target!)
+            .first()
+            .elementHandle({ timeout: deadline.timeout() }),
+        );
+      }
+      if (!targetHandle)
+        throw new ObxError(
+          "TARGET_MISS",
+          `Scroll target not found: ${options.target}`,
+        );
+    }
+
+    const measure = async () =>
+      deadline.run(() =>
+        page.evaluate(
+          ({ el }) => {
+            const chain: {
+              x: number;
+              y: number;
+              maxX: number;
+              maxY: number;
+            }[] = [];
+            let cur: Element | null =
+              (el as Element | null) ?? document.scrollingElement;
+            const seen = new Set<Element>();
+            while (cur && !seen.has(cur)) {
+              seen.add(cur);
+              chain.push({
+                x: Math.round(cur.scrollLeft),
+                y: Math.round(cur.scrollTop),
+                maxX: Math.max(
+                  0,
+                  Math.round(cur.scrollWidth - cur.clientWidth),
+                ),
+                maxY: Math.max(
+                  0,
+                  Math.round(cur.scrollHeight - cur.clientHeight),
+                ),
+              });
+              cur = cur.parentElement;
+            }
+            const root = document.scrollingElement;
+            if (root && !seen.has(root)) {
+              chain.push({
+                x: Math.round(root.scrollLeft),
+                y: Math.round(root.scrollTop),
+                maxX: Math.max(
+                  0,
+                  Math.round(root.scrollWidth - root.clientWidth),
+                ),
+                maxY: Math.max(
+                  0,
+                  Math.round(root.scrollHeight - root.clientHeight),
+                ),
+              });
+            }
+            return chain;
+          },
+          { el: targetHandle },
+        ),
+      );
+
+    try {
+      const before = await measure();
+      if (targetHandle) {
+        const box = await deadline.run(() => targetHandle!.boundingBox());
+        if (box) {
+          await deadline.run(() =>
+            page.mouse.move(box.x + box.width / 2, box.y + box.height / 2),
+          );
+        }
+      }
+      await deadline.run(() => page.mouse.wheel(reqX, reqY));
+      await deadline.run(() => Bun.sleep(40));
+      const after = await measure();
+
+      let deltaX = 0;
+      let deltaY = 0;
+      let atBoundary = false;
+      const count = Math.min(before.length, after.length);
+      for (let i = 0; i < count; i++) {
+        const dx = after[i].x - before[i].x;
+        const dy = after[i].y - before[i].y;
+        if (Math.abs(dx) > Math.abs(deltaX)) deltaX = dx;
+        if (Math.abs(dy) > Math.abs(deltaY)) deltaY = dy;
+      }
+      const primary = after[0];
+      if (primary) {
+        if (direction === "up") atBoundary = primary.y <= 0;
+        else if (direction === "down") atBoundary = primary.y >= primary.maxY;
+        else if (direction === "left") atBoundary = primary.x <= 0;
+        else if (direction === "right") atBoundary = primary.x >= primary.maxX;
+      }
+      return {
+        ok: true as const,
+        direction,
+        amount,
+        deltaX,
+        deltaY,
+        moved: deltaX !== 0 || deltaY !== 0,
+        atBoundary,
+      };
+    } finally {
+      await targetHandle?.dispose().catch(() => {});
+    }
   }
 
   async wait(options: BrowseWaitOptions) {
@@ -1468,6 +1873,9 @@ export class BrowseSession {
           url: doc.url,
           query: options.query,
           onlyMainContent: !options.full,
+          contentSelector: options.contentSelector,
+          schema: options.schema,
+          baseline: options.baseline,
           redactPII: options.redactPII,
           sanitize: options.sanitize,
           format: options.format,
@@ -1663,6 +2071,15 @@ export class BrowseSession {
           case "open":
             result = await this.open(step.url, step);
             break;
+          case "back":
+            result = await this.back({ timeoutMs: step.timeoutMs });
+            break;
+          case "forward":
+            result = await this.forward({ timeoutMs: step.timeoutMs });
+            break;
+          case "reload":
+            result = await this.reload({ timeoutMs: step.timeoutMs });
+            break;
           case "snapshot":
             result = await this.snapshot(step);
             break;
@@ -1682,6 +2099,22 @@ export class BrowseSession {
               timeoutMs: step.timeoutMs,
             });
             break;
+          case "type":
+            result = await this.type(step.target, step.text, {
+              delay: step.delay,
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "check":
+            result = await this.check(step.target, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "uncheck":
+            result = await this.uncheck(step.target, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
           case "press":
             result = await this.press(step.target, step.key, {
               timeoutMs: step.timeoutMs,
@@ -1689,6 +2122,7 @@ export class BrowseSession {
             break;
           case "select":
             result = await this.select(step.target, step.value, {
+              byLabel: step.byLabel,
               timeoutMs: step.timeoutMs,
             });
             break;
@@ -1699,6 +2133,7 @@ export class BrowseSession {
             break;
           case "scroll":
             result = await this.scroll(step.direction, step.amount, {
+              target: step.target,
               timeoutMs: step.timeoutMs,
             });
             break;

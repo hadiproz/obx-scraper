@@ -416,6 +416,27 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         writeMeta();
         return res;
       }
+      case "back": {
+        const res = await session.back({
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
+      case "forward": {
+        const res = await session.forward({
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
+      case "reload": {
+        const res = await session.reload({
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
       case "snapshot":
         return session.snapshot(
           params as Parameters<BrowseSession["snapshot"]>[0],
@@ -443,6 +464,32 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         writeMeta();
         return res;
       }
+      case "type": {
+        const res = await session.type(
+          String(params.target ?? ""),
+          String(params.text ?? ""),
+          {
+            delay: params.delay as number | undefined,
+            timeoutMs: params.timeoutMs as number | undefined,
+          },
+        );
+        writeMeta();
+        return res;
+      }
+      case "check": {
+        const res = await session.check(String(params.target ?? ""), {
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
+      case "uncheck": {
+        const res = await session.uncheck(String(params.target ?? ""), {
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
       case "press": {
         const res = await session.press(
           String(params.target ?? ""),
@@ -456,7 +503,10 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         const res = await session.select(
           String(params.target ?? ""),
           String(params.value ?? ""),
-          { timeoutMs: params.timeoutMs as number | undefined },
+          {
+            byLabel: params.byLabel as boolean | undefined,
+            timeoutMs: params.timeoutMs as number | undefined,
+          },
         );
         writeMeta();
         return res;
@@ -467,9 +517,13 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         });
       case "scroll":
         return session.scroll(
-          (params.direction as "up" | "down" | undefined) ?? "down",
+          (params.direction as "up" | "down" | "left" | "right" | undefined) ??
+            "down",
           (params.amount as number | undefined) ?? 600,
-          { timeoutMs: params.timeoutMs as number | undefined },
+          {
+            target: params.target as string | undefined,
+            timeoutMs: params.timeoutMs as number | undefined,
+          },
         );
       case "wait": {
         const res = await session.wait(
@@ -503,13 +557,13 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         return res;
       }
       case "tabsSwitch": {
-        const res = await session.tabsSwitch(Number(params.index));
+        const res = await session.tabsSwitch(params.index as number | string);
         writeMeta();
         return res;
       }
       case "tabsClose": {
         const res = await session.tabsClose(
-          params.index === undefined ? undefined : Number(params.index),
+          params.index as number | string | undefined,
         );
         writeMeta();
         return res;

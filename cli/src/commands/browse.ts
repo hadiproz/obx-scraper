@@ -28,6 +28,10 @@ import {
 } from "../lib/args";
 import { usage } from "../lib/out";
 import { present, stringify } from "../lib/present";
+import {
+  loadBaselineOption,
+  parseSchemaOption,
+} from "../lib/projection-options";
 
 const browseFlags = {
   ...display,
@@ -54,9 +58,16 @@ const browseFlags = {
   "strip-data-uri": bool,
   sanitize: str,
   format: str,
+  "content-selector": str,
+  schema: str,
+  diff: str,
+  "save-baseline": str,
   tables: bool,
   microdata: bool,
   amount: str,
+  target: str,
+  delay: str,
+  "by-label": bool,
   ms: str,
   selector: str,
   text: str,
@@ -90,6 +101,10 @@ const commandFlags: Record<string, string[]> = {
     "strip-data-uri",
     "sanitize",
     "format",
+    "content-selector",
+    "schema",
+    "diff",
+    "save-baseline",
     "tables",
     "microdata",
   ],
@@ -97,7 +112,9 @@ const commandFlags: Record<string, string[]> = {
   recon: ["limit"],
   click: ["force", "no-heal"],
   fill: ["no-heal"],
-  scroll: ["amount"],
+  type: ["delay"],
+  select: ["by-label"],
+  scroll: ["amount", "target"],
   wait: ["ms", "selector", "text", "text-gone", "url"],
 };
 
@@ -236,6 +253,9 @@ export async function run(args: string[]) {
     f["read-only"] &&
     ![
       "open",
+      "back",
+      "forward",
+      "reload",
       "act",
       "snapshot",
       "read",
@@ -308,6 +328,46 @@ export async function run(args: string[]) {
       };
     }
 
+    case "back": {
+      if (rest.length) usage("obx browse back takes no positional arguments");
+      const data = (await callSession(session, "back", { timeoutMs })) as {
+        navigated: boolean;
+        url: string;
+        title: string;
+      };
+      return {
+        data,
+        text: data.navigated
+          ? `Back to ${data.url}`
+          : `No back history (${data.url})`,
+      };
+    }
+
+    case "forward": {
+      if (rest.length)
+        usage("obx browse forward takes no positional arguments");
+      const data = (await callSession(session, "forward", { timeoutMs })) as {
+        navigated: boolean;
+        url: string;
+        title: string;
+      };
+      return {
+        data,
+        text: data.navigated
+          ? `Forward to ${data.url}`
+          : `No forward history (${data.url})`,
+      };
+    }
+
+    case "reload": {
+      if (rest.length) usage("obx browse reload takes no positional arguments");
+      const data = (await callSession(session, "reload", { timeoutMs })) as {
+        url: string;
+        title: string;
+      };
+      return { data, text: `Reloaded ${data.url}` };
+    }
+
     case "tabs": {
       const [action = "list", arg] = rest;
       if (f["read-only"] && action !== "list")
@@ -328,7 +388,7 @@ export async function run(args: string[]) {
           const text = data.tabs
             .map(
               (t) =>
-                `${t.active ? "*" : " "} [${t.index}] ${t.title || "(untitled)"} (${t.url})`,
+                `${t.active ? "*" : " "} [${t.index}:${t.id}] ${t.title || "(untitled)"} (${t.url})`,
             )
             .join("\n");
           return { data, text: await present(text, f) };
@@ -337,36 +397,48 @@ export async function run(args: string[]) {
           const data = (await callSession(session, "tabsNew", {
             url: arg,
             timeoutMs,
-          })) as { index: number; url: string; title: string };
+          })) as { id: string; index: number; url: string; title: string };
           return {
             data,
-            text: `Opened tab [${data.index}] ${data.url}`,
+            text: `Opened tab [${data.index}:${data.id}] ${data.url}`,
           };
         }
         case "switch": {
-          const index = number(arg, "index", 0);
+          if (!arg)
+            usage(
+              "Expected tab index or ID: obx browse tabs switch <index|id>",
+            );
+          const index = /^t[1-9]\d*$/.test(arg) ? arg : number(arg, "index", 0);
           if (index === undefined)
-            usage("Expected tab index: obx browse tabs switch <index>");
+            usage(
+              "Expected tab index or ID: obx browse tabs switch <index|id>",
+            );
           const data = (await callSession(session, "tabsSwitch", {
             index,
-          })) as { index: number; url: string; title: string };
+          })) as { id: string; index: number; url: string; title: string };
           return {
             data,
-            text: `Switched to tab [${data.index}] ${data.url}`,
+            text: `Switched to tab [${data.index}:${data.id}] ${data.url}`,
           };
         }
         case "close": {
-          const index = number(arg, "index", 0);
+          const index =
+            arg === undefined
+              ? undefined
+              : /^t[1-9]\d*$/.test(arg)
+                ? arg
+                : number(arg, "index", 0);
           const data = (await callSession(session, "tabsClose", {
             index,
           })) as {
+            closedId: string;
             closedIndex: number;
             activeIndex: number;
             remaining: number;
           };
           return {
             data,
-            text: `Closed tab [${data.closedIndex}]; active [${data.activeIndex}] (${data.remaining} open)`,
+            text: `Closed tab [${data.closedIndex}:${data.closedId}]; active [${data.activeIndex}] (${data.remaining} open)`,
           };
         }
         default:
@@ -460,9 +532,14 @@ export async function run(args: string[]) {
       const sanitize = choice(f.sanitize, ["off", "mark", "strip"]);
       if (f["strip-data-uri"] && fmt === "rawHtml")
         usage("Conflicting --strip-data-uri and --format rawHtml flags");
+      const schema = parseSchemaOption(f.schema);
+      const baseline = await loadBaselineOption(f.diff);
       const page = (await callSession(session, "read", {
         query: f.query,
         full: Boolean(f.full),
+        contentSelector: f["content-selector"],
+        schema,
+        baseline,
         redactPII: Boolean(f["redact-pii"]),
         stripDataUri: f["strip-data-uri"] ? true : undefined,
         sanitize,
@@ -473,15 +550,19 @@ export async function run(args: string[]) {
       })) as PageRead;
       const exit = page.quality.state === "ok" ? 0 : 3;
       const payload = page.payload ?? page.markdown ?? page.text;
+      if (exit === 0 && f["save-baseline"] && page.snapshot) {
+        await Bun.write(f["save-baseline"], stringify(page.snapshot));
+      }
       const text = await present(
         stringify(
-          f.tables || f.microdata
-            ? {
-                content: payload,
-                tables: page.tables,
-                microdata: page.microdata,
-              }
-            : payload,
+          page.diff ??
+            (f.tables || f.microdata
+              ? {
+                  content: payload,
+                  tables: page.tables,
+                  microdata: page.microdata,
+                }
+              : payload),
         ),
         f,
       );
@@ -493,6 +574,8 @@ export async function run(args: string[]) {
           status: page.status,
           quality: page.quality,
           content: payload,
+          json: page.json,
+          diff: page.diff,
           metadata: page.metadata,
           highlights: page.highlights,
           tables: page.tables,
@@ -538,6 +621,38 @@ export async function run(args: string[]) {
       return { data, text: `Filled ${rest[0]}` };
     }
 
+    case "type": {
+      if (rest.length !== 2 || !rest[0].trim())
+        usage("Expected target and text: obx browse type <target> <text>");
+      const data = await callSession(session, "type", {
+        target: rest[0],
+        text: rest[1],
+        delay: number(f.delay, "delay", 0),
+        timeoutMs,
+      });
+      return { data, text: `Typed into ${rest[0]}` };
+    }
+
+    case "check": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected target: obx browse check <target>");
+      const data = await callSession(session, "check", {
+        target: rest[0],
+        timeoutMs,
+      });
+      return { data, text: `Checked ${rest[0]}` };
+    }
+
+    case "uncheck": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected target: obx browse uncheck <target>");
+      const data = await callSession(session, "uncheck", {
+        target: rest[0],
+        timeoutMs,
+      });
+      return { data, text: `Unchecked ${rest[0]}` };
+    }
+
     case "press": {
       if (rest.length !== 2 || !rest[0].trim() || !rest[1].trim())
         usage("Expected target and key: obx browse press <target> <key>");
@@ -555,6 +670,7 @@ export async function run(args: string[]) {
       const data = await callSession(session, "select", {
         target: rest[0],
         value: rest[1],
+        byLabel: f["by-label"] ? true : undefined,
         timeoutMs,
       });
       return { data, text: `Selected ${rest[1]} on ${rest[0]}` };
@@ -572,15 +688,29 @@ export async function run(args: string[]) {
 
     case "scroll": {
       if (rest.length > 1)
-        usage("Expected optional direction: obx browse scroll [down|up]");
-      const direction = choice(rest[0], ["down", "up"]) ?? "down";
+        usage(
+          "Expected optional direction: obx browse scroll [down|up|left|right]",
+        );
+      const direction =
+        choice(rest[0], ["down", "up", "left", "right"]) ?? "down";
       const amount = number(f.amount, "amount", 0) ?? 600;
-      const data = await callSession(session, "scroll", {
+      const data = (await callSession(session, "scroll", {
         direction,
         amount,
+        target: f.target,
         timeoutMs,
-      });
-      return { data, text: `Scrolled ${direction} ${amount}px` };
+      })) as {
+        direction: string;
+        amount: number;
+        deltaX: number;
+        deltaY: number;
+        moved: boolean;
+        atBoundary: boolean;
+      };
+      return {
+        data,
+        text: `Scrolled ${direction} (dx=${data.deltaX}, dy=${data.deltaY}, moved=${data.moved}, boundary=${data.atBoundary})`,
+      };
     }
 
     case "wait": {

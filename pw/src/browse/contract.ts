@@ -31,9 +31,17 @@ const url: Rule = (v) => {
 const ref = (v: unknown) => typeof v === "string" && /^@e[1-9]\d*$/.test(v);
 const target = (v: unknown) =>
   typeof v === "string" && !!v.trim() && (!v.startsWith("@") || ref(v));
+const tabRef = (v: unknown) =>
+  (typeof v === "number" && Number.isInteger(v) && v >= 0) ||
+  (typeof v === "string" && /^t[1-9]\d*$/.test(v));
+const plainObject = (v: unknown) =>
+  !!v && typeof v === "object" && !Array.isArray(v);
 const waitKeys = ["ms", "selector", "text", "textGone", "url"];
 const steps = {
   open: { url, timeoutMs: timeout, warmup: bool },
+  back: { timeoutMs: timeout },
+  forward: { timeoutMs: timeout },
+  reload: { timeoutMs: timeout },
   snapshot: {
     scope: optional(text),
     interactiveOnly: bool,
@@ -50,6 +58,9 @@ const steps = {
     full: bool,
     redactPII: bool,
     format: choice("markdown", "text", "html", "rawHtml", "json"),
+    contentSelector: optional(text),
+    schema: optional(plainObject),
+    baseline: optional(plainObject),
     tables: bool,
     microdata: bool,
     stripDataUri: bool,
@@ -58,12 +69,21 @@ const steps = {
   },
   click: { target, heal: bool, force: bool, timeoutMs: timeout },
   fill: { target, value: string, heal: bool, timeoutMs: timeout },
+  type: {
+    target,
+    text: string,
+    delay: optional(integer(0, 5000)),
+    timeoutMs: timeout,
+  },
+  check: { target, timeoutMs: timeout },
+  uncheck: { target, timeoutMs: timeout },
   press: { target, key: text, timeoutMs: timeout },
-  select: { target, value: string, timeoutMs: timeout },
+  select: { target, value: string, byLabel: bool, timeoutMs: timeout },
   hover: { target, timeoutMs: timeout },
   scroll: {
-    direction: choice("up", "down"),
+    direction: choice("up", "down", "left", "right"),
     amount: optional(integer(0)),
+    target: optional(target),
     timeoutMs: timeout,
   },
   wait: {
@@ -83,8 +103,8 @@ const commands: Record<string, Fields> = {
   close: {},
   tabsList: {},
   tabsNew: { url: optional(url), timeoutMs: timeout },
-  tabsClose: { index: optional(integer(0)) },
-  tabsSwitch: { index: integer(0) },
+  tabsClose: { index: optional(tabRef) },
+  tabsSwitch: { index: tabRef },
   shot: {
     path: optional(text),
     fullPage: bool,
@@ -173,6 +193,9 @@ export function validateCommand(
 
 const readOnlyKinds = new Set([
   "open",
+  "back",
+  "forward",
+  "reload",
   "snapshot",
   "read",
   "hover",
