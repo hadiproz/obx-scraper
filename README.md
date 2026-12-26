@@ -47,7 +47,11 @@ bin/obx get https://example.org --schema '{"heading":{"selector":"h1","required"
 bin/obx crawl docs --json
 ```
 
-`get`, `batch`, `crawl`, and `map` start with HTTP by default. A `403`, `429`, or `503` triggers full Obscura stealth (`--stealth --platform windows`) even with an empty response. Cloudflare and Vercel challenges, bot-block pages and thin JavaScript shells also trigger browser fallback for normal content reads. `404`, `410`, and `500` stay on HTTP.
+`get`, `batch`, `crawl`, and `map` start with HTTP by default. A `429` with a valid `Retry-After` sets a runtime host cooldown. The HTTP scraper retries once within the deadline on the original origin, otherwise returning `RATE_LIMITED`. A `403`, `429` without a valid delay, or `503` triggers full Obscura stealth (`--stealth --platform windows`) even with an empty response. Cloudflare and Vercel challenges, bot-block pages and thin JavaScript shells also trigger browser fallback for normal content reads. `404`, `410`, and `500` stay on HTTP.
+
+For delayed content, `get --wait-until networkidle` selects the browser and waits within `--timeout`. Other modes are `load` (browser default), `domcontentloaded`, and `commit`. The SDK option is `waitUntil`. Map and crawl support `maxSitemapBytes` (50 MiB by default) for decoded sitemap files.
+
+On a fresh, unproxied browser page, SDK `headers` supports `Accept`, `Accept-Language`, and non-sensitive `X-` headers for the initial document only. The runtime fetches that document through Bun and renders it in the browser. Redirects and subresources receive no overrides. Unsupported headers and combinations with managed identities, storage, supplied browsers or pages, proxies, or robots enforcement are rejected.
 
 Use `--js` (`js: true`) to go straight to the browser or `--http` (`http: true`) for strict HTTP-only reads with no browser fallback. Combining them is a usage error. `js: false` keeps automatic fallback. On a non-root path, a browser `403` or bot block triggers one origin-root warm-up and retry unless disabled with `--no-warmup` (`warmup: false`).
 

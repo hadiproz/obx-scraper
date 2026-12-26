@@ -483,6 +483,7 @@ test("browser warmup uses post-redirect origin, isolates warmup failures, respec
       if (pathname === "/count-capture") {
         return new Response(
           `<!doctype html><html><head><title>Single capture</title></head><body><main>Enough content on this deep page to pass quality checks without issues.</main><script>
+            setTimeout(()=>document.querySelector("main").textContent="Updated deep page",120);
             window.__walks = 0;
             const desc = Object.getOwnPropertyDescriptor(Node.prototype, "firstChild");
             Object.defineProperty(document, "firstChild", {
@@ -563,17 +564,23 @@ test("browser warmup uses post-redirect origin, isolates warmup failures, respec
     expect(preserved.content.text).toContain("Original inspectable 403 body");
 
     // 3. Normal 200 OK deep-path load runs capture() once, not twice.
+    const url = `http://127.0.0.1:${targetServer.port}/count-capture`;
+    expect(
+      (await runtime.scrape({ url, js: true, format: "rawHtml" })).content
+        .payload,
+    ).toContain('data-walks="1"');
     const lease = await runtime.openPage({
-      url: `http://127.0.0.1:${targetServer.port}/count-capture`,
+      url,
       js: true,
     });
     try {
+      await Bun.sleep(180);
       const read = await lease.read();
-      expect(read.text).toContain("Enough content on this deep page");
-      expect(read.rawHtml).toContain('data-walks="1"');
+      expect(read.text).toContain("Updated deep page");
+      expect(read.rawHtml).toContain('data-walks="2"');
       // A second read must run a fresh capture.
       const readAgain = await lease.read();
-      expect(readAgain.rawHtml).toContain('data-walks="2"');
+      expect(readAgain.rawHtml).toContain('data-walks="3"');
     } finally {
       await lease.close();
     }
@@ -642,5 +649,148 @@ test("explicit actions skip HTTP, stop after failure and keep receipts free of f
     });
   } finally {
     await runtime.close();
+  }
+});
+
+test("browser headers apply only to the initial document", async () => {
+  const hits: string[] = [];
+  const target = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      hits.push(`${path}:${req.headers.get("x-example")}`);
+      return new Response(
+        path === "/image"
+          ? "image"
+          : '<html><body>Document with a subresource.<img src="/image"></body></html>',
+        {
+          headers: {
+            "content-type": path === "/image" ? "text/plain" : "text/html",
+          },
+        },
+      );
+    },
+  });
+  const source = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      hits.push(`start:${req.headers.get("x-example")}`);
+      return Response.redirect(target.url.href);
+    },
+  });
+  const runtime = createRuntime(local);
+  try {
+    const url = source.url.href;
+    expect(
+      (
+        await runtime.scrape({
+          url,
+          js: true,
+          headers: { authorization: "private" },
+        })
+      ).errors[0].code,
+    ).toBe("INVALID_OPTION");
+    const lease = await runtime.openPage({
+      url,
+      headers: { "x-example": "example" },
+    });
+    await lease.close();
+    expect(hits).toContain("start:example");
+    expect(hits).toContain("/:null");
+    expect(hits).toContain("/image:null");
+    hits.length = 0;
+    const direct = await runtime.scrape({
+      url: target.url.href,
+      js: true,
+      headers: { "x-example": "example" },
+    });
+    expect(direct.content.text).toContain("Document with a subresource");
+    expect(hits).toContain("/:example");
+    expect(hits).toContain("/image:null");
+  } finally {
+    await runtime.close();
+    source.stop(true);
+    target.stop(true);
+  }
+}, 15000);
+
+test("Retry-After delays one retry, shares cooldown and respects cancellation", async () => {
+  const hits: number[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      hits.push(Date.now());
+      return new Response("busy", {
+        status: 429,
+        headers: {
+          "retry-after":
+            hits.length === 1
+              ? "1"
+              : new Date(Date.now() + 60000).toUTCString(),
+        },
+      });
+    },
+  });
+  const runtime = createRuntime(local),
+    url = server.url.href;
+  try {
+    const pending = runtime.scrape({ url });
+    await Bun.sleep(100);
+    expect((await runtime.scrape({ url, timeoutMs: 200 })).errors[0].code).toBe(
+      "RATE_LIMITED",
+    );
+    expect(
+      (await runtime.scrape({ url }, AbortSignal.timeout(50))).errors[0].code,
+    ).toBe("DEADLINE_EXCEEDED");
+    expect(await pending).toMatchObject({ status: 429, state: "failed" });
+    expect(hits[1] - hits[0]).toBeGreaterThanOrEqual(990);
+    expect((await runtime.scrape({ url })).status).toBe(429);
+    expect(hits).toHaveLength(2);
+    expect(runtime.stats().browserSpawns).toBe(0);
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
+
+test("fast hosts run alongside slow queues in direct and ordered batch work", async () => {
+  const hits: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      hits.push(path);
+      if (path !== "/fast") await Bun.sleep(60);
+      return new Response("Enough text for a successful response.");
+    },
+  });
+  const runtime = createRuntime({
+    ...local,
+    maxHostConcurrency: 1,
+    maxHttpConcurrency: 2,
+    statePath: ":memory:",
+  });
+  const urls = [
+    ...Array.from({ length: 6 }, (_, i) => server.url.origin + "/slow" + i),
+    `http://localhost:${server.port}/fast`,
+  ];
+  try {
+    await Promise.all(
+      urls.map((url) => runtime.scrape({ url, httpOnly: true })),
+    );
+    expect(hits.slice(0, 2)).toContain("/fast");
+    hits.length = 0;
+    const ordered = [];
+    for await (const item of runtime.batch(urls, { concurrency: 2 }))
+      ordered.push(item.index);
+    expect(hits.slice(0, 2)).toContain("/fast");
+    expect(ordered).toEqual([0, 1, 2, 3, 4, 5, 6]);
+  } finally {
+    await runtime.close();
+    server.stop(true);
   }
 });

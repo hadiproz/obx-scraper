@@ -20,6 +20,7 @@ const options = {
   ...display,
   ...browser,
   ...fetchOptions,
+  "wait-until": str,
   schema: str,
   tables: bool,
   microdata: bool,
@@ -52,6 +53,18 @@ function schema(value: unknown): asserts value is Schema {
 export async function run(args: string[]) {
   const { positionals, values: f } = parse(args, options);
   const url = single(positionals);
+  const waitUntil = f["wait-until"];
+  if (
+    waitUntil !== undefined &&
+    (f.http ||
+      (waitUntil !== "load" &&
+        waitUntil !== "domcontentloaded" &&
+        waitUntil !== "networkidle" &&
+        waitUntil !== "commit"))
+  )
+    usage(
+      "--wait-until requires browser mode and load, domcontentloaded, networkidle or commit",
+    );
   let fields: Schema | undefined, baseline: Snapshot | undefined;
   if (f.schema) {
     let parsed: unknown;
@@ -78,6 +91,7 @@ export async function run(args: string[]) {
   return withRuntime(f, async (runtime) => {
     const result = await runtime.scrape({
       url,
+      waitUntil,
       format: format(f.format),
       onlyMainContent: !f.full,
       query: f.query,

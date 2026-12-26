@@ -44,6 +44,12 @@ const server = Bun.serve({
         return new Response(
           `<urlset><url><loc>${origin}/b</loc></url></urlset>`,
         );
+      case "/delayed":
+        return html(
+          `Loading<script>setTimeout(()=>document.querySelector('main').textContent='Delayed data is now ready.',300)</script>`,
+        );
+      case "/traffic":
+        return html(`<script>setInterval(()=>fetch('/tiny'),100)</script>`);
       case "/spa":
         return html(
           `Loading…<script>document.querySelector('main').textContent='Rendered inside the local browser.';/*${"x".repeat(3200)}*/</script>`,
@@ -282,6 +288,24 @@ test("schema extraction, baseline and diff", async () => {
   const next = await json([...args, "--diff", "baseline.json"]);
   expect(next.diff.changes).toEqual([]);
 });
+test("get accepts bounded browser readiness", async () => {
+  expect(
+    (await json(["get", base + "/delayed", "--wait-until", "networkidle"]))
+      .content,
+  ).toContain("Delayed data");
+  const traffic = await cli([
+    "get",
+    base + "/traffic",
+    "--wait-until",
+    "networkidle",
+    "--timeout",
+    "2200",
+    "--allow-private-network",
+    "--json",
+  ]);
+  expect(traffic.out).toContain("DEADLINE_EXCEEDED");
+  expect((await cli(["get", base, "--wait-until", "invalid"])).exit).toBe(2);
+}, 15000);
 test("get escalates SPA shell to the local browser", async () => {
   const page = await json(["get", base + "/spa"]);
   expect(page.acquisitionMode).toBe("browser");
@@ -608,7 +632,8 @@ test("NDJSON compact manifests follow -o and replace an existing stream file", a
     .map((line) => JSON.parse(line));
   expect(events.map((event) => event.type)).toEqual(["item", "summary"]);
   expect(body).not.toContain('"content"');
-  expect(events[0]).toMatchObject({ index: 0, file: expect.any(String) });
+  expect(events[0].index).toBe(0);
+  expect(typeof events[0].file).toBe("string");
   expect((await Bun.file(events[0].file).json()).content).toContain("Orchards");
 });
 test("NDJSON batch acknowledges each receipt only after its file and event are written", async () => {

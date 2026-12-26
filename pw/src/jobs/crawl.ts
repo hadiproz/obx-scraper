@@ -39,6 +39,7 @@ export interface CrawlRequest
   maxPages?: number;
   maxDepth?: number;
   sitemaps?: boolean;
+  maxSitemapBytes?: number;
 }
 export interface CrawlItemResult {
   recordId: string;

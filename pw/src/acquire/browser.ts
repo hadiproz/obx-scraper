@@ -1,5 +1,5 @@
 import type { Route } from "playwright-core";
-import { resolveTarget, validateUrl } from "./network-policy";
+import { fetchPinned, resolveTarget, validateUrl } from "./network-policy";
 import { project, type PageRead } from "../runtime/project";
 import type { Connection } from "../engine/connection";
 import {
@@ -14,7 +14,7 @@ import type { StateDatabase } from "../state/database";
 import { Deadline, ObxError } from "../runtime/deadline";
 import type { RuntimeConfig, ScrapeRequest } from "../runtime/request";
 import { isBotBlock } from "./bot-block";
-import { acquireHttp } from "./http";
+import { acquireHttp, collectBody } from "./http";
 import { isTextual, sniffMedia } from "./media";
 
 export interface PageLease {
@@ -43,9 +43,37 @@ export async function openBrowserPage(
   actions: ActionReceipt[],
   state: StateDatabase,
   recordId?: string,
+  immediateRead = false,
 ): Promise<PageLease> {
   const allowPrivate = config.allowPrivateNetwork ?? false;
   const url = validateUrl(request.url, allowPrivate);
+  const headers = new Headers(request.headers);
+  for (const name of headers.keys()) {
+    if (
+      !/^(?:accept|accept-language|x-[a-z0-9-]+)$/.test(name) ||
+      /auth|cookie|key|secret|token|credential|forwarded|proxy/i.test(name)
+    )
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Unsupported browser navigation header",
+      );
+  }
+  let sendHeaders = !headers.keys().next().done;
+  if (
+    sendHeaders &&
+    (config.proxy ||
+      config.identity ||
+      config.storageDir ||
+      config.page ||
+      config.browser ||
+      config.obeyRobots ||
+      request.page)
+  )
+    throw new ObxError(
+      "INVALID_OPTION",
+      "Custom navigation headers require an unproxied, fresh page without a robots policy",
+    );
+  let redirect: URL | undefined;
   await resolveTarget(url, allowPrivate, deadline);
   const { page, release } = await connection.acquire(deadline, request.page);
   const owned = !request.page && !config.page;
@@ -73,7 +101,51 @@ export async function openBrowserPage(
         tracker.test(target.hostname)
       )
         return await route.abort();
-      await resolveTarget(target, allowPrivate, deadline);
+      const address = await resolveTarget(target, allowPrivate, deadline);
+      const req = route.request();
+      if (
+        sendHeaders &&
+        req.isNavigationRequest() &&
+        req.frame() === page.mainFrame() &&
+        target.href === url.href.split("#")[0]
+      ) {
+        sendHeaders = false;
+        // A browser header override can follow redirects without another route event.
+        const response = await fetchPinned(
+          target,
+          address,
+          new Headers({
+            ...req.headers(),
+            ...Object.fromEntries(headers),
+            "accept-encoding": "identity",
+          }),
+          deadline,
+        );
+        const location = response.headers.get("location");
+        if (location && [301, 302, 303, 307, 308].includes(response.status)) {
+          await response.body?.cancel();
+          redirect = validateUrl(new URL(location, target), allowPrivate);
+          return await route.fulfill({
+            status: 200,
+            contentType: "text/html",
+            body: "",
+          });
+        }
+        const body = await collectBody(response, request.maxBytes);
+        const outgoing = new Headers(response.headers);
+        for (const key of [
+          "content-length",
+          "content-encoding",
+          "transfer-encoding",
+          "connection",
+        ])
+          outgoing.delete(key);
+        return await route.fulfill({
+          status: response.status,
+          headers: Object.fromEntries(outgoing),
+          body: Buffer.from(body),
+        });
+      }
       await route.fallback();
     } catch {
       await route.abort().catch(() => {});
@@ -194,12 +266,16 @@ export async function openBrowserPage(
     await deadline.run(() => page.route("**/*", guard));
     if (request.viewport)
       await deadline.run(() => page.setViewportSize(request.viewport!));
-    const response = await deadline.run(() =>
-      page.goto(url.href, {
-        timeout: deadline.timeout(),
-        waitUntil: request.waitUntil ?? "load",
-      }),
-    );
+    const navigate = (target: URL) =>
+      deadline.run(() =>
+        page.goto(target.href, {
+          timeout: deadline.timeout(),
+          waitUntil: request.waitUntil ?? "load",
+        }),
+      );
+    let response = await navigate(url);
+    if (redirect) response = await navigate(redirect);
+    sendHeaders = false;
     status = response?.status() ?? null;
     const landed = validateUrl(page.url(), allowPrivate);
     const responseContentType = response?.headers()["content-type"] ?? "";
@@ -229,6 +305,7 @@ export async function openBrowserPage(
           landed.href,
           {
             ...request,
+            headers: undefined,
             allowPrivateNetwork: allowPrivate,
             probeMarkdownSiblings: false,
           },
@@ -303,6 +380,7 @@ export async function openBrowserPage(
         }
       }
     }
+    if (!immediateRead) initialCapture = undefined;
     for (const action of request.actions ?? []) {
       if ((await lease.act(action)).status !== "confirmed") return lease;
     }

@@ -3,6 +3,8 @@ import {
   followRedirects,
   validateUrl,
   type HttpOptions,
+  type HostCooldowns,
+  RateLimited,
 } from "./network-policy";
 import {
   isBotBlock,
@@ -89,6 +91,7 @@ function decodeBody(bytes: Uint8Array, contentType: string) {
 export async function collectBody(
   response: Response,
   maxBytes = 5 * 1024 * 1024,
+  signal?: AbortSignal,
 ) {
   positive(maxBytes, "maxBytes");
   const overflow = new ObxError(
@@ -103,6 +106,8 @@ export async function collectBody(
   }
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
+  const cancel = () => void reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", cancel, { once: true });
   let body = new Uint8Array(Math.min(maxBytes, 64 * 1024));
   let length = 0;
   try {
@@ -125,6 +130,7 @@ export async function collectBody(
       length = next;
     }
   } finally {
+    signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
 }
@@ -163,7 +169,11 @@ function indexEntry(body: string, url: URL) {
   }
 }
 
-async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
+async function probe(
+  url: URL,
+  options: HttpOptions & { cooldowns?: HostCooldowns },
+  deadline: Deadline,
+) {
   const path = url.pathname.replace(/\/+$/, "");
   if (
     !(
@@ -187,7 +197,10 @@ async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
       );
       const { response, url: final } = await followRedirects(
         target,
-        { allowPrivateNetwork: options.allowPrivateNetwork },
+        {
+          allowPrivateNetwork: options.allowPrivateNetwork,
+          cooldowns: options.cooldowns,
+        },
         budget,
         {
           Accept: MARKDOWN_ACCEPT,
@@ -225,7 +238,8 @@ async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
         truncated: false,
         ...markdown(text),
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof RateLimited) throw error;
       return;
     } // A probe miss must leave time for the main request.
   }
@@ -254,7 +268,7 @@ function refreshTarget(value: string, from: URL) {
 
 export async function acquireHttp(
   input: string,
-  options: HttpOptions = {},
+  options: HttpOptions & { cooldowns?: HostCooldowns } = {},
   deadline = new Deadline(),
 ): Promise<AcquiredSource | Escalation> {
   let target = validateUrl(input, options.allowPrivateNetwork);

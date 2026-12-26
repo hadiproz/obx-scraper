@@ -1,3 +1,4 @@
+import { marked } from "marked";
 import { expect, test } from "bun:test";
 import { compileHtml } from "../src";
 import { htmlToMarkdown, MAX_MARKDOWN_BYTES } from "../src/content/html-stream";
@@ -307,4 +308,14 @@ test("embedded __NEXT_DATA__ preserves inline links and short entity fragments w
   });
   expect(doc.text).toContain("US President Donald Trump said this week");
   expect(doc.text).toContain("Traders are bracing for the expiration of about");
+});
+
+test("card links render one destination with a separate description", () => {
+  const markdown = htmlToMarkdown(
+    '<a href="/products/1"><h3>Title</h3><p>Desc</p></a>',
+  );
+  expect(markdown).toBe("[Title](/products/1)\n\nDesc");
+  expect(marked.parser(marked.lexer(markdown))).toContain(
+    '<a href="/products/1">Title</a>',
+  );
 });

@@ -35,6 +35,7 @@ const migrations = [
     run_id TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
     origin TEXT NOT NULL
   ) STRICT;`,
+  `CREATE INDEX requests_ordered ON requests(run_id,seq);`,
 ];
 
 export interface PruneStats {

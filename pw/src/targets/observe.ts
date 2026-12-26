@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { Page, Frame } from "playwright-core";
 import {
   ariaSnapshot,
   type SemanticOptions,
@@ -20,18 +20,24 @@ export interface Observation {
   recipes: TargetRecipe[];
 }
 
-const epochs = new WeakMap<Page, number>();
+const epochs = new WeakMap<Frame, number>();
+const tracked = new WeakSet<Page>();
 let sequence = 0;
-export function epoch(page: Page) {
-  if (!epochs.has(page)) {
-    const advance = () => {
-      epochs.set(page, ++sequence);
+export function epoch(page: Page, owner = page.mainFrame()) {
+  if (!tracked.has(page)) {
+    const advance = (frame: Frame) => {
+      epochs.set(frame, ++sequence);
     };
-    advance();
     page.on("framenavigated", advance);
     page.on("framedetached", advance);
+    tracked.add(page);
   }
-  return `${page.url()}@${epochs.get(page)}`;
+  const path: number[] = [];
+  for (let frame: Frame | null = owner; frame; frame = frame.parentFrame()) {
+    if (!epochs.has(frame)) epochs.set(frame, ++sequence);
+    path.push(epochs.get(frame)!);
+  }
+  return `${owner.url()}@${path.join(".")}`;
 }
 
 export function checkEpoch(page: Page, expected: string) {
@@ -48,14 +54,28 @@ export async function observePage(
   options: SemanticOptions = {},
 ): Promise<Observation> {
   const deadline = new Deadline(options.timeout);
+  async function currentEpoch() {
+    if (!options.frameSelector) return epoch(page);
+    const handle = await page
+      .locator(options.frameSelector)
+      .elementHandle({ timeout: deadline.timeout() });
+    try {
+      const frame = await handle.contentFrame();
+      if (!frame)
+        throw new ObxError("STALE_TARGET", "Frame is no longer available");
+      return epoch(page, frame);
+    } finally {
+      await handle.dispose();
+    }
+  }
   let current: string, snapshot: string;
   do {
-    current = epoch(page);
+    current = await deadline.run(currentEpoch);
     snapshot = await ariaSnapshot(page, {
       ...options,
       timeout: deadline.timeout(),
     });
-  } while (epoch(page) !== current);
+  } while ((await deadline.run(currentEpoch)) !== current);
   const recipes: TargetRecipe[] = [];
   let pendingLink: TargetRecipe | undefined;
   let pendingLinkIndent = -1;

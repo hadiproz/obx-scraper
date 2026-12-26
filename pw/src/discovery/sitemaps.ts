@@ -1,7 +1,11 @@
 import { Parser } from "htmlparser2";
 import { rankByBM25 } from "../content/bm25";
 import { Deadline, ObxError, positive } from "../runtime/deadline";
-import { validateUrl, followRedirects } from "../acquire/network-policy";
+import {
+  validateUrl,
+  followRedirects,
+  type HostCooldowns,
+} from "../acquire/network-policy";
 import { collectBody } from "../acquire/http";
 import type { ScrapeRequest } from "../runtime/request";
 import type { ScrapeResult } from "../runtime/result";
@@ -20,6 +24,7 @@ export interface MapRequest extends LinkOptions {
   query?: string;
   maxUrls?: number;
   maxSitemapDepth?: number;
+  maxSitemapBytes?: number;
   timeoutMs?: number;
   js?: boolean;
   httpOnly?: boolean;
@@ -73,10 +78,15 @@ export async function sitemapUrls(
   request: SitemapRequest,
   allowPrivate = false,
   signal?: AbortSignal,
+  cooldowns?: HostCooldowns,
 ) {
   const root = validateUrl(request.url, allowPrivate);
   const deadline = new Deadline(request.timeoutMs, signal);
   const cap = positive(request.maxUrls ?? 5000, "maxUrls");
+  const maxBytes = positive(
+    request.maxSitemapBytes ?? 50 * 1024 * 1024,
+    "maxSitemapBytes",
+  );
   const maxDepth = request.maxSitemapDepth ?? 3;
   if (maxDepth !== 0) positive(maxDepth, "maxSitemapDepth");
   const start = discoveryScope(
@@ -86,11 +96,11 @@ export async function sitemapUrls(
   );
   const scope = linkFilter(start, { entireDomain: request.entireDomain });
   const allowed = linkFilter(start, request);
-  async function read(url: string) {
+  async function read(url: string, limit = maxBytes) {
     try {
       const hop = await followRedirects(
         new URL(url),
-        { allowPrivateNetwork: allowPrivate },
+        { allowPrivateNetwork: allowPrivate, cooldowns },
         deadline,
         {},
         true,
@@ -103,12 +113,24 @@ export async function sitemapUrls(
           );
         return "";
       }
-      return new TextDecoder().decode(
-        await collectBody(hop.response, 2 * 1024 * 1024),
-      );
-    } catch {
+      let bytes = await collectBody(hop.response, limit);
+      // HTTP content coding is already decoded; a gzip file still has its magic bytes.
+      if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+        const decoded = new Blob([bytes])
+          .stream()
+          .pipeThrough(new DecompressionStream("gzip"));
+        bytes = await deadline.run(() =>
+          collectBody(new Response(decoded), limit, deadline.signal()),
+        );
+      }
+      return new TextDecoder().decode(bytes);
+    } catch (error) {
       deadline.assertNotExpired();
-      request.onWarning?.("Discovery request failed");
+      request.onWarning?.(
+        error instanceof ObxError && error.code === "BODY_TOO_LARGE"
+          ? `Discovery response exceeds ${limit} bytes`
+          : "Discovery request failed or invalid compressed body",
+      );
       return "";
     }
   }
@@ -128,13 +150,21 @@ export async function sitemapUrls(
     seen.add(url);
     queue.push({ url, depth });
   }
-  const robots = await read(root.origin + "/robots.txt");
+  const robots = await read(root.origin + "/robots.txt", 2 * 1024 * 1024);
   for (const [, value] of robots.matchAll(/^[ \t]*sitemap:[ \t]*([^\s#]+)/gim))
     enqueue(value, root.origin, 0);
   enqueue("/sitemap.xml", root.origin, 0);
   for (const { url, depth } of queue) {
     deadline.assertNotExpired();
-    const parsed = parseSitemap(await read(url));
+    const xml = await read(url);
+    if (!xml) continue;
+    const parsed = parseSitemap(xml);
+    deadline.assertNotExpired();
+    if (
+      !parsed.urls.length &&
+      !/<(?:[\w.-]+:)?(?:urlset|sitemapindex)\b[^>]*\/>/i.test(xml)
+    )
+      request.onWarning?.("No readable sitemap entries");
     for (const value of parsed.urls) {
       if (parsed.index) enqueue(value, url, depth + 1);
       else {

@@ -108,7 +108,19 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
   type Grid = { rows: string[][]; align: string[]; room: number };
   let table: Grid | undefined;
   const noop = () => {};
-  const block = () => writer.break();
+  let anchor: { href: string; start: number; writer: Writer } | undefined;
+  function finishLink() {
+    if (!anchor || anchor.writer !== writer) return;
+    writer.write(`](${destination(anchor.href)})`, true);
+    anchor = undefined;
+  }
+  function block() {
+    if (anchor && anchor.writer === writer) {
+      if (writer.parts.length === anchor.start) return;
+      finishLink();
+    }
+    writer.break();
+  }
   function enter(tag: string, attrs: Record<string, string>): () => void {
     if (tag === "title") inTitle = true;
     if (
@@ -239,7 +251,7 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
     }
     if (/^h[1-6]$/.test(tag)) {
       block();
-      writer.write("#".repeat(Number(tag[1])) + " ");
+      if (!anchor) writer.write("#".repeat(Number(tag[1])) + " ");
       return block;
     }
     const mark = markers.get(tag);
@@ -254,7 +266,8 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
     if (tag === "a" && attrs.href) {
       writer.write("[");
       writer.opening = true;
-      return () => writer.write(`](${destination(attrs.href)})`, true);
+      anchor = { href: attrs.href, start: writer.parts.length, writer };
+      return finishLink;
     }
     if (tag === "img" && attrs.src)
       writer.write(

@@ -35,7 +35,7 @@ test("lazy private WAL database, durable uncertain and interrupted tickets", asy
       foreign_keys: 1,
       busy_timeout: 5000,
       cache_size: -2048,
-      user_version: 2,
+      user_version: 3,
     })) {
       expect(Object.values(state.db.query(`PRAGMA ${key}`).get()!)[0]).toBe(
         value,
@@ -45,8 +45,18 @@ test("lazy private WAL database, durable uncertain and interrupted tickets", asy
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect((await click()).error).toBe("ACTION_UNCERTAIN");
     startAction(state, "interrupted", "click");
+    state.db.run("DROP INDEX requests_ordered; PRAGMA user_version=2;");
     state.close();
     state = new StateDatabase(path);
+    const plan = JSON.stringify(
+      state.db
+        .query(
+          "EXPLAIN QUERY PLAN SELECT seq,result FROM requests WHERE run_id=? AND seq>? AND state!='acknowledged' ORDER BY seq LIMIT 1",
+        )
+        .all("job", 0),
+    );
+    expect(plan).toContain("requests_ordered");
+    expect(plan).not.toContain("TEMP B-TREE");
     expect(
       state.db
         .query("SELECT state FROM action_tickets WHERE ticket_id='once'")
@@ -124,6 +134,16 @@ test("strict healing, child gating and invalidation of observed recipes", async 
     const observed = await page.observe({ recipes: true });
     const recipe = observed.recipes.find((r) => r.name === "Submit form")!;
     expect(recipe.role).toBe("button");
+    await page.act({
+      kind: "evaluate",
+      expression: `new Promise(resolve=>{const frame=document.querySelector('#frame');frame.onload=()=>resolve(true);frame.src='/child?new'})`,
+    });
+    expect(
+      (await page.observe({ frameSelector: "#frame", recipes: true })).epoch,
+    ).not.toBe(child.epoch);
+    expect((await page.act({ kind: "click", recipe })).status).toBe(
+      "confirmed",
+    );
     expect(
       (await page.act({ kind: "fill", label: "Search query", value: "secret" }))
         .status,

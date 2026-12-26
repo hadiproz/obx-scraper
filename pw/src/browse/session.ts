@@ -1032,9 +1032,9 @@ export class BrowseSession {
       if (ms !== undefined) {
         if (!Number.isFinite(ms) || ms < 0)
           throw new ObxError("INVALID_OPTION", "Invalid wait duration");
-        await Bun.sleep(Math.min(ms, deadline.timeout()));
-        if (ms > deadline.timeout())
+        if (ms >= deadline.timeout())
           throw new ObxError("DEADLINE_EXCEEDED", "Wait exceeds deadline");
+        await Bun.sleep(ms);
       }
       if (selector !== undefined) {
         assertMainFrame({ scope: selector });
@@ -1282,8 +1282,9 @@ export class BrowseSession {
 
   async act(
     steps: readonly BrowseStep[],
-    options: { readOnly?: boolean } = {},
+    options: { readOnly?: boolean; timeoutMs?: number } = {},
   ) {
+    const deadline = this.budget(options.timeoutMs);
     if (!Array.isArray(steps) || !steps.length)
       throw new ObxError(
         "INVALID_OPTION",
@@ -1305,68 +1306,90 @@ export class BrowseSession {
       kind: BrowseStep["kind"];
       result: unknown;
     }[] = [];
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      let result: unknown;
-      switch (step.kind) {
-        case "open":
-          result = await this.open(step.url, { timeoutMs: step.timeoutMs });
-          break;
-        case "snapshot":
-          result = await this.snapshot(step);
-          break;
-        case "read":
-          result = await this.read(step);
-          break;
-        case "click":
-          result = await this.click(step.target, {
-            heal: step.heal,
-            force: step.force,
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "fill":
-          result = await this.fill(step.target, step.value, {
-            heal: step.heal,
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "press":
-          result = await this.press(step.target, step.key, {
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "select":
-          result = await this.select(step.target, step.value, {
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "hover":
-          result = await this.hover(step.target, { timeoutMs: step.timeoutMs });
-          break;
-        case "scroll":
-          result = await this.scroll(step.direction, step.amount, {
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "wait":
-          result = await this.wait(step);
-          break;
-        case "eval":
-          result = await this.eval(step.expression, {
-            timeoutMs: step.timeoutMs,
-          });
-          break;
-        case "recon":
-          result = await this.recon({ limit: step.limit });
-          break;
-        default:
-          throw new ObxError(
-            "INVALID_OPTION",
-            `Unknown step kind at index ${i}`,
-          );
+    try {
+      for (let i = 0; i < steps.length; i++) {
+        const input = steps[i];
+        const remaining = deadline.timeout();
+        const step = {
+          ...input,
+          timeoutMs: Math.min(input.timeoutMs ?? remaining, remaining),
+          timeout: Math.min(input.timeout ?? remaining, remaining),
+        };
+        let result: unknown;
+        switch (step.kind) {
+          case "open":
+            result = await this.open(step.url, { timeoutMs: step.timeoutMs });
+            break;
+          case "snapshot":
+            result = await this.snapshot(step);
+            break;
+          case "read":
+            result = await this.read(step);
+            break;
+          case "click":
+            result = await this.click(step.target, {
+              heal: step.heal,
+              force: step.force,
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "fill":
+            result = await this.fill(step.target, step.value, {
+              heal: step.heal,
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "press":
+            result = await this.press(step.target, step.key, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "select":
+            result = await this.select(step.target, step.value, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "hover":
+            result = await this.hover(step.target, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "scroll":
+            result = await this.scroll(step.direction, step.amount, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "wait":
+            result = await this.wait(step);
+            break;
+          case "eval":
+            result = await this.eval(step.expression, {
+              timeoutMs: step.timeoutMs,
+            });
+            break;
+          case "recon":
+            result = await this.recon({ limit: step.limit });
+            break;
+          default:
+            throw new ObxError(
+              "INVALID_OPTION",
+              `Unknown step kind at index ${i}`,
+            );
+        }
+        results.push({ step: i, kind: step.kind, result });
       }
-      results.push({ step: i, kind: step.kind, result });
+      deadline.assertNotExpired();
+    } catch (error) {
+      if (
+        !deadline.remainingMs() ||
+        (error instanceof ObxError && error.code === "DEADLINE_EXCEEDED") ||
+        (error instanceof Error && error.name === "TimeoutError")
+      )
+        throw new ObxError(
+          "DEADLINE_EXCEEDED",
+          `Recipe deadline exceeded after ${results.length}/${steps.length} completed steps`,
+        );
+      throw error;
     }
     return { ok: true as const, steps: results };
   }

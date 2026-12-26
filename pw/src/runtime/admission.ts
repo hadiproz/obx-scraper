@@ -89,41 +89,34 @@ export class RuntimeAdmission {
     return semaphore;
   }
 
-  async acquireHttp(hostname: string, signal: AbortSignal) {
-    const releaseHttp = await this.http.acquire(signal);
+  private async acquire(
+    global: Semaphore,
+    hostname: string,
+    signal: AbortSignal,
+  ) {
     const host = this.host(hostname);
-    try {
-      const releaseHost = await host.acquire(signal);
-      return () => {
-        releaseHost();
-        if (host.idle && this.hosts.get(hostname) === host)
-          this.hosts.delete(hostname);
-        releaseHttp();
-      };
-    } catch (error) {
+    let releaseHost: (() => void) | undefined;
+    const cleanup = () => {
+      releaseHost?.();
       if (host.idle && this.hosts.get(hostname) === host)
         this.hosts.delete(hostname);
-      releaseHttp();
+    };
+    try {
+      releaseHost = await host.acquire(signal);
+      const release = await global.acquire(signal);
+      return () => {
+        release();
+        cleanup();
+      };
+    } catch (error) {
+      cleanup();
       throw error;
     }
   }
-
-  async acquireBrowser(hostname: string, signal: AbortSignal) {
-    const releaseBrowser = await this.browser.acquire(signal);
-    const host = this.host(hostname);
-    try {
-      const releaseHost = await host.acquire(signal);
-      return () => {
-        releaseHost();
-        if (host.idle && this.hosts.get(hostname) === host)
-          this.hosts.delete(hostname);
-        releaseBrowser();
-      };
-    } catch (error) {
-      if (host.idle && this.hosts.get(hostname) === host)
-        this.hosts.delete(hostname);
-      releaseBrowser();
-      throw error;
-    }
+  acquireHttp(hostname: string, signal: AbortSignal) {
+    return this.acquire(this.http, hostname, signal);
+  }
+  acquireBrowser(hostname: string, signal: AbortSignal) {
+    return this.acquire(this.browser, hostname, signal);
   }
 }

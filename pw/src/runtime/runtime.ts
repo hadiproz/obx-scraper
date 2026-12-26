@@ -1,6 +1,10 @@
 import { openBrowserPage, type PageLease } from "../acquire/browser";
 import { acquireHttp } from "../acquire/http";
-import { validateUrl } from "../acquire/network-policy";
+import {
+  validateUrl,
+  HostCooldowns,
+  RateLimited,
+} from "../acquire/network-policy";
 import { createConnection } from "../engine/connection";
 import type { ActionReceipt } from "../engine/actions";
 import { Deadline, ObxError, positive } from "./deadline";
@@ -35,6 +39,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
     maxBrowserConcurrency,
     maxHostConcurrency,
   );
+  const cooldowns = new HostCooldowns();
   const connection = createConnection(config);
   const leases = new Set<PageLease>();
   const shutdown = new AbortController();
@@ -90,7 +95,9 @@ export function createRuntime(config: RuntimeConfig = {}) {
     deadline: Deadline,
     actions: ActionReceipt[],
     recordId?: string,
+    immediateRead = false,
   ) {
+    await cooldowns.wait(new URL(request.url), deadline);
     const release = await admission.acquireBrowser(
       hostKey(request.url),
       deadline.signal(),
@@ -105,6 +112,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
         actions,
         state,
         recordId,
+        immediateRead,
       );
     } catch (error) {
       release();
@@ -169,33 +177,49 @@ export function createRuntime(config: RuntimeConfig = {}) {
         );
         const options = {
           ...request,
+          cooldowns,
           format: needsHtml ? ("json" as const) : request.format,
           allowPrivateNetwork: config.allowPrivateNetwork,
           probeMarkdownSiblings: needsHtml
             ? false
             : (request.probeMarkdownSiblings ?? config.probeMarkdownSiblings),
         };
-        const release = await admission.acquireHttp(
-          hostKey(request.url),
-          deadline.signal(),
-        );
         let result;
-        try {
-          result = await acquireHttp(request.url, options, deadline);
-          if (
-            !("escalate" in result) &&
-            (result.mode === "md-suffix" || result.mode === "llms-txt") &&
-            evaluateQuality({ ...result, stage: "markdown-probe" }).state !==
-              "ok"
-          ) {
-            result = await acquireHttp(
-              request.url,
-              { ...options, probeMarkdownSiblings: false },
-              deadline,
-            );
+        const target = new URL(request.url);
+        for (let attempt = 0; ; attempt++) {
+          await cooldowns.wait(target, deadline);
+          const release = await admission.acquireHttp(
+            hostKey(request.url),
+            deadline.signal(),
+          );
+
+          try {
+            result = await acquireHttp(request.url, options, deadline);
+            if (
+              !("escalate" in result) &&
+              (result.mode === "md-suffix" || result.mode === "llms-txt") &&
+              evaluateQuality({ ...result, stage: "markdown-probe" }).state !==
+                "ok"
+            ) {
+              result = await acquireHttp(
+                request.url,
+                { ...options, probeMarkdownSiblings: false },
+                deadline,
+              );
+            }
+            if (attempt && result.status === 429) throw new RateLimited(target);
+            break;
+          } catch (error) {
+            if (
+              !(error instanceof RateLimited) ||
+              attempt ||
+              error.url.origin !== target.origin
+            )
+              throw error;
+            options.probeMarkdownSiblings = false;
+          } finally {
+            release();
           }
-        } finally {
-          release();
         }
         deadline.assertNotExpired();
         if (!("escalate" in result)) {
@@ -216,7 +240,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
         escalatedMeta = { status: result.status, finalUrl: result.finalUrl };
       }
       attemptedBrowser = true;
-      const lease = await open(request, deadline, actions, recordId);
+      const lease = await open(request, deadline, actions, recordId, true);
       try {
         return finish(
           outcome(
@@ -247,13 +271,15 @@ export function createRuntime(config: RuntimeConfig = {}) {
         undefined,
         failure,
         !!input.redactPII,
-        attemptedBrowser
-          ? {
-              acquisitionMode: "browser",
-              status: escalatedMeta?.status ?? null,
-              finalUrl: escalatedMeta?.finalUrl ?? null,
-            }
-          : undefined,
+        failure instanceof RateLimited
+          ? { status: 429, finalUrl: failure.url.href }
+          : attemptedBrowser
+            ? {
+                acquisitionMode: "browser",
+                status: escalatedMeta?.status ?? null,
+                finalUrl: escalatedMeta?.finalUrl ?? null,
+              }
+            : undefined,
       );
     }
   }
@@ -302,6 +328,7 @@ export function createRuntime(config: RuntimeConfig = {}) {
         { ...request, timeoutMs: request.timeoutMs ?? config.timeoutMs },
         config.allowPrivateNetwork,
         combine(signal),
+        cooldowns,
       ),
   };
   const api = {

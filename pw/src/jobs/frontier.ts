@@ -36,10 +36,15 @@ export interface JobRuntime extends MapRuntime {
   ): Promise<ScrapeResult>;
 }
 
+function host(work: Work) {
+  return URL.parse(work.url)?.hostname.replace(/\.$/, "") ?? "";
+}
+
 function reserve<T>(
   store: Receipts<T>,
   limit: number,
-  max: number,
+  max: number | undefined,
+  running: Map<string, number>,
   query?: string,
 ) {
   const { db, runId } = store;
@@ -49,7 +54,7 @@ function reserve<T>(
       `SELECT seq,record_id,idx,url,depth,anchor FROM requests
     WHERE run_id=? AND state='pending' ORDER BY depth,seq LIMIT ?`,
     )
-    .all(runId, query ? 2000 : limit);
+    .all(runId, query ? 2000 : Math.max(128, limit));
   if (!candidates.length) return [];
   if (query) {
     const scores = new Map(
@@ -65,15 +70,33 @@ function reserve<T>(
         a.seq - b.seq,
     );
   }
+  // Within each depth, interleave hosts while retaining each host's ranked order.
+  const counts = new Map(running);
+  const priority = new Map<number, number>();
+  for (const row of candidates) {
+    const key = host(row),
+      count = counts.get(key) ?? 0;
+    priority.set(row.seq, count);
+    counts.set(key, count + 1);
+  }
+  if (counts.size > 1)
+    candidates.sort(
+      (a, b) =>
+        a.depth - b.depth || priority.get(a.seq)! - priority.get(b.seq)!,
+    );
   return db
     .transaction(() => {
       store.assertOwner();
-      const { n } = db
-        .query<{ n: number }, [string]>(
-          "SELECT count(*) n FROM requests WHERE run_id=? AND state!='pending'",
-        )
-        .get(runId)!;
-      const rows = candidates.slice(0, Math.max(0, Math.min(limit, max - n)));
+      // Batches already have a fixed input set; only crawls need a page cap.
+      if (max !== undefined) {
+        const { n } = db
+          .query<{ n: number }, [string]>(
+            "SELECT count(*) n FROM requests WHERE run_id=? AND state!='pending'",
+          )
+          .get(runId)!;
+        limit = Math.max(0, Math.min(limit, max - n));
+      }
+      const rows = candidates.slice(0, limit);
       for (const row of rows)
         db.query(
           "UPDATE requests SET state='leased' WHERE seq=? AND state='pending'",
@@ -131,9 +154,12 @@ export function job<T extends { result: ScrapeResult }>(
     if (done) return;
     let cursor = 0;
     const active = new Set<Promise<void>>();
+    const running = new Map<string, number>();
     const ready: number[] = [];
     let failure: unknown;
     function launch(work: Work) {
+      const key = host(work);
+      running.set(key, (running.get(key) ?? 0) + 1);
       const task = pool
         .process(work, signal)
         .then(({ item, discover }) => {
@@ -144,7 +170,12 @@ export function job<T extends { result: ScrapeResult }>(
         .catch((error) => {
           failure = error;
         })
-        .finally(() => active.delete(task));
+        .finally(() => {
+          active.delete(task);
+          const left = running.get(key)! - 1;
+          if (left) running.set(key, left);
+          else running.delete(key);
+        });
       active.add(task);
     }
     try {
@@ -162,7 +193,8 @@ export function job<T extends { result: ScrapeResult }>(
           for (const work of reserve(
             store,
             concurrency - active.size,
-            pool.max,
+            pool.ordered ? undefined : pool.max,
+            running,
             pool.query,
           ))
             launch(work);

@@ -257,6 +257,10 @@ test("BrowseSession achieves zero DOM mutations across snapshot, duplicate-role 
     expect(opened.status).toBe(200);
     expect(opened.title).toBe("Browse Fixture");
 
+    await session.wait({ ms: 120, timeout: 200 });
+    await expect(session.wait({ ms: 200, timeout: 200 })).rejects.toThrow(
+      "deadline",
+    );
     const fullSnap = await session.snapshot();
     expect(fullSnap.tree).toContain("[ref=@e1]");
     expect(fullSnap.refs.length).toBeGreaterThanOrEqual(4);
@@ -640,6 +644,29 @@ test("daemon answers ping and lists sessions during a slow open while snapshot w
     );
     const [, result] = await Promise.all([opening, snapshot]);
     expect(result).toMatchObject({ tree: expect.stringContaining("Loaded") });
+    await expect(
+      callSession(
+        "busy",
+        "act",
+        {
+          steps: [
+            { kind: "wait", ms: 75 },
+            { kind: "wait", ms: 100 },
+            { kind: "eval", expression: "window.late=true" },
+          ],
+          timeoutMs: 150,
+        },
+        options,
+      ),
+    ).rejects.toThrow("1/3 completed steps");
+    expect(
+      await callSession(
+        "busy",
+        "eval",
+        { expression: "!!window.late" },
+        options,
+      ),
+    ).toMatchObject({ value: false });
     expect(await listSessions(tempDir)).toMatchObject([{ pid: ping.pid }]);
   } finally {
     server.stop(true);

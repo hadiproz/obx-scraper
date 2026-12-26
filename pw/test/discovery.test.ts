@@ -210,3 +210,39 @@ test("map combines robots, cyclic indexes, and start-page links with bounded BM2
     server.stop(true);
   }
 });
+
+test("sitemap file and HTTP gzip respect the decoded size limit", async () => {
+  const xml = `<urlset><!--${" ".repeat(2200000)}--><url><loc>/entry</loc></url></urlset>`;
+  const gzip = Bun.gzipSync(xml);
+  let coding = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      return req.url.endsWith("robots.txt")
+        ? new Response("")
+        : new Response(gzip, {
+            headers: coding ? { "content-encoding": "gzip" } : {},
+          });
+    },
+  });
+  const runtime = createRuntime({ allowPrivateNetwork: true });
+  const url = server.url.href;
+  try {
+    expect(await runtime.sitemapUrls({ url })).toEqual([url + "entry"]);
+    const warnings: string[] = [];
+    expect(
+      await runtime.sitemapUrls({
+        url,
+        maxSitemapBytes: 65536,
+        onWarning: (m) => warnings.push(m),
+      }),
+    ).toEqual([]);
+    expect(warnings.join()).toContain("65536");
+    coding = true;
+    expect(await runtime.sitemapUrls({ url })).toEqual([url + "entry"]);
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});

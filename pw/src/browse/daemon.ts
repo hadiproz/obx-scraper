@@ -390,7 +390,10 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       case "act": {
         const res = await session.act(
           params.steps as Parameters<BrowseSession["act"]>[0],
-          { readOnly: params.readOnly as boolean | undefined },
+          {
+            readOnly: params.readOnly as boolean | undefined,
+            timeoutMs: params.timeoutMs as number | undefined,
+          },
         );
         writeMeta();
         return res;
@@ -467,10 +470,23 @@ export async function runBrowseDaemon(config: DaemonConfig) {
             );
             continue;
           }
+          const received = performance.now();
           const respond = async () => {
             const id = req.id ?? "";
             try {
-              const result = await dispatch(req.method, req.params ?? {});
+              const params = req.params ?? {};
+              if (
+                req.method === "act" &&
+                typeof params.timeoutMs === "number"
+              ) {
+                params.timeoutMs -= Math.floor(performance.now() - received);
+                if (params.timeoutMs <= 0)
+                  throw new ObxError(
+                    "DEADLINE_EXCEEDED",
+                    "Recipe deadline exceeded while queued; 0 completed steps",
+                  );
+              }
+              const result = await dispatch(req.method, params);
               const response: RpcResponse = { id, ok: true, result };
               writeSocket(socket, JSON.stringify(response) + "\n");
             } catch (error) {
@@ -594,7 +610,12 @@ export async function callSession(
       );
   }
 
-  return sendRpc(socketPath, method, params, rpcTimeoutMs + 5_000);
+  return sendRpc(
+    socketPath,
+    method,
+    method === "act" ? { ...params, timeoutMs: rpcTimeoutMs } : params,
+    rpcTimeoutMs + 5_000,
+  );
 }
 
 export async function listSessions(
