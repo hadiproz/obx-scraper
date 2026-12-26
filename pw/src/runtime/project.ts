@@ -12,6 +12,10 @@ import {
   redactPII,
   redactUrlPII,
 } from "../content/projections";
+import {
+  sanitizeProjection,
+  type SanitizeDiagnostics,
+} from "../content/sanitize";
 import { evaluateQuality, type QualityInput } from "../content/quality";
 import {
   extractSchema,
@@ -31,6 +35,7 @@ export interface Projection {
   snapshot?: Snapshot;
   diff?: ReturnType<typeof diffSnapshot>;
   redaction?: ReturnType<typeof redactPII>["diagnostics"];
+  sanitization?: SanitizeDiagnostics;
   compilerWarnings?: readonly string[];
   payload?: unknown;
 }
@@ -145,6 +150,13 @@ export async function project(
   if (request.redactPII) {
     const { value, diagnostics } = redactPII(content);
     content = { ...value, redaction: diagnostics };
+  }
+  if (request.sanitize && request.sanitize !== "off") {
+    const { value, diagnostics } = sanitizeProjection(
+      content,
+      request.sanitize,
+    );
+    content = { ...value, sanitization: diagnostics };
   }
   const payload = media ?? content.highlights?.markdown ?? content[format];
   quality.selectedPayloadChars =

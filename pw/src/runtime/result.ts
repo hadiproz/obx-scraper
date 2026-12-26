@@ -144,6 +144,7 @@ export function outcome(
       snapshot: source?.snapshot,
       diff: source?.diff,
       redaction: source?.redaction,
+      sanitization: source?.sanitization,
       payload: source?.payload,
     },
     actions,

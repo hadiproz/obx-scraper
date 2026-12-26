@@ -16,6 +16,7 @@ export type PageData = Omit<ScrapeResult, "content" | "quality"> & {
   microdata?: ScrapeResult["content"]["microdata"];
   diff?: ScrapeResult["content"]["diff"];
   redaction?: ScrapeResult["content"]["redaction"];
+  sanitization?: ScrapeResult["content"]["sanitization"];
 };
 export function pageData(result: ScrapeResult, inspect = true): PageData {
   const { content, quality, ...info } = result;
@@ -28,6 +29,7 @@ export function pageData(result: ScrapeResult, inspect = true): PageData {
     microdata,
     diff,
     redaction,
+    sanitization,
     payload,
   } = content;
   const optional = <T>(key: string, value: T | undefined) =>
@@ -50,6 +52,7 @@ export function pageData(result: ScrapeResult, inspect = true): PageData {
           ...optional("microdata", microdata),
           ...optional("diff", diff),
           ...optional("redaction", redaction),
+          ...optional("sanitization", sanitization),
         }
       : {}),
   };

@@ -2,6 +2,7 @@ import type { Schema, Snapshot } from "@obx/core";
 import {
   bool,
   browser,
+  choice,
   display,
   fetchOptions,
   format,
@@ -28,6 +29,8 @@ const options = {
   "save-baseline": str,
   "max-scroll-steps": str,
   "block-trackers": bool,
+  "strip-data-uri": bool,
+  sanitize: str,
   inspect: bool,
 };
 export const help = optionHelp("obx get <url>", options);
@@ -88,11 +91,15 @@ export async function run(args: string[]) {
       usage("Invalid baseline");
     baseline = saved;
   }
+  const fmt = format(f.format);
+  const sanitize = choice(f.sanitize, ["off", "mark", "strip"]);
+  if (f["strip-data-uri"] && fmt === "rawHtml")
+    usage("Conflicting --strip-data-uri and --format rawHtml flags");
   return withRuntime(f, async (runtime) => {
     const result = await runtime.scrape({
       url,
       waitUntil,
-      format: format(f.format),
+      format: fmt,
       onlyMainContent: !f.full,
       query: f.query,
       schema: fields,
@@ -100,6 +107,8 @@ export async function run(args: string[]) {
       includeTables: f.tables,
       includeMicrodata: f.microdata,
       redactPII: f["redact-pii"],
+      stripDataUri: f["strip-data-uri"] ? true : undefined,
+      sanitize,
       js: f.js ? true : undefined,
       httpOnly: f.http ? true : undefined,
       warmup: f["no-warmup"] ? false : undefined,

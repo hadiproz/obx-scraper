@@ -34,7 +34,17 @@ const target = (v: unknown) =>
 const waitKeys = ["ms", "selector", "text", "textGone", "url"];
 const steps = {
   open: { url, timeoutMs: timeout, warmup: bool },
-  snapshot: { scope: optional(text), interactiveOnly: bool, timeout },
+  snapshot: {
+    scope: optional(text),
+    interactiveOnly: bool,
+    timeout,
+    delta: bool,
+    since: optional(integer(1)),
+    find: optional(text),
+    depth: optional(integer(0, 64)),
+    maxRefs: optional(integer(1, 10_000)),
+    shadow: choice("open", "none"),
+  },
   read: {
     query: optional(text),
     full: bool,
@@ -42,6 +52,8 @@ const steps = {
     format: choice("markdown", "text", "html", "rawHtml", "json"),
     tables: bool,
     microdata: bool,
+    stripDataUri: bool,
+    sanitize: choice("off", "mark", "strip"),
     timeoutMs: timeout,
   },
   click: { target, heal: bool, force: bool, timeoutMs: timeout },
@@ -153,6 +165,8 @@ export function validateCommand(
     (params.fullPage || params.pdf || (params.ref && params.selector))
   )
     invalid("Conflicting shot options");
+  if (method === "read" && params.stripDataUri && params.format === "rawHtml")
+    invalid("Conflicting stripDataUri and rawHtml format");
   if (method === "act")
     validateSteps(params.steps, params.readOnly as boolean | undefined);
 }

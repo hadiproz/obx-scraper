@@ -1,12 +1,13 @@
 /// <reference lib="dom" />
 import type { Page } from "playwright-core";
-import { Deadline, positive } from "../runtime/deadline";
+import { Deadline, ObxError, positive } from "../runtime/deadline";
 import { inspectHtml } from "../acquire/html";
 
 export interface CaptureOptions {
   maxBytes?: number;
   maxNodes?: number;
   preserveRaw?: boolean;
+  stripDataUri?: boolean;
 }
 
 export async function capture(
@@ -14,14 +15,21 @@ export async function capture(
   options: CaptureOptions = {},
   deadline = new Deadline(),
 ) {
+  if (options.stripDataUri && options.preserveRaw) {
+    throw new ObxError(
+      "INVALID_OPTION",
+      "Cannot combine --strip-data-uri with --format rawHtml",
+    );
+  }
   const limits = {
     maxBytes: positive(options.maxBytes ?? 4 * 1024 * 1024, "maxBytes"),
     maxNodes: positive(options.maxNodes ?? 50_000, "maxNodes"),
     preserveRaw: Boolean(options.preserveRaw),
+    stripDataUri: Boolean(options.stripDataUri),
   };
   // Walk iteratively in the renderer. Never serialize a whole subtree across CDP.
   const result = await deadline.run(() =>
-    page.evaluate(({ maxBytes, maxNodes, preserveRaw }) => {
+    page.evaluate(({ maxBytes, maxNodes, preserveRaw, stripDataUri }) => {
       const VOID = new Set([
         "AREA",
         "BASE",
@@ -42,7 +50,9 @@ export async function capture(
       const pieces: string[] = [];
       let bytes = 0,
         nodes = 0,
-        truncated = false;
+        truncated = false,
+        strippedDataUris = 0,
+        strippedBytes = 0;
 
       function utf8Length(str: string) {
         let n = 0;
@@ -91,6 +101,15 @@ export async function capture(
         const attrs = el.attributes;
         for (let i = 0; i < attrs.length; i++) {
           const a = attrs[i];
+          if (
+            stripDataUri &&
+            !preserveRaw &&
+            /^\s*data:image\//i.test(a.value)
+          ) {
+            strippedDataUris++;
+            strippedBytes += utf8Length(a.value);
+            continue;
+          }
           const escaped = a.value
             .replaceAll("&", "&amp;")
             .replaceAll('"', "&quot;");
@@ -177,7 +196,14 @@ export async function capture(
         }
         node = node.nextSibling;
       }
-      return { rawHtml: pieces.join(""), url: location.href, bytes, truncated };
+      return {
+        rawHtml: pieces.join(""),
+        url: location.href,
+        bytes,
+        truncated,
+        strippedDataUris,
+        strippedBytes,
+      };
     }, limits),
   );
   const { text, title } = inspectHtml(result.rawHtml);

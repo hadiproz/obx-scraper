@@ -29,7 +29,17 @@ import {
   observePage,
   type Observation,
 } from "../targets/observe";
+import { observeOpenShadow, type ShadowCoverage } from "../targets/shadow";
+import type { SanitizeMode } from "../content/sanitize";
 import { MAX_TELEMETRY, validateSteps } from "./contract";
+import {
+  capSnapshotRefs,
+  clipTreeDepth,
+  computeSnapshotDelta,
+  filterSnapshotByQuery,
+  type SnapshotBaseline,
+  type SnapshotDelta,
+} from "./delta";
 
 export interface BrowseSessionOptions extends EngineOptions {
   statePath?: string;
@@ -50,20 +60,34 @@ export interface BrowseRef {
   frameUrl?: string;
   frameIndex?: number;
   readOnly?: boolean;
+  shadow?: boolean;
+  hostPath?: string;
 }
 
 export interface BrowseSnapshotOptions {
   scope?: string;
   interactiveOnly?: boolean;
   timeout?: number;
+  delta?: boolean;
+  since?: number;
+  find?: string;
+  depth?: number;
+  maxRefs?: number;
+  shadow?: "open" | "none";
 }
 
 export interface BrowseSnapshotResult {
   url: string;
   title: string;
   epoch: string;
+  revision: number;
+  mode: "full" | "unchanged" | "delta";
+  baseRevision?: number;
   tree: string;
   refs: Omit<BrowseRef, "epoch" | "frameSelector">[];
+  delta?: SnapshotDelta<Omit<BrowseRef, "epoch" | "frameSelector">>;
+  omittedRefs?: number;
+  shadowCoverage?: ShadowCoverage;
 }
 
 export interface BrowseOpenResult {
@@ -79,6 +103,8 @@ export interface BrowseReadOptions {
   format?: ScrapeRequest["format"];
   tables?: boolean;
   microdata?: boolean;
+  stripDataUri?: boolean;
+  sanitize?: SanitizeMode;
   timeoutMs?: number;
 }
 
@@ -322,6 +348,11 @@ export class BrowseSession {
   private readonly releases = new Map<Page, () => Promise<void>>();
   private readonly guards = new Map<Page, (route: Route) => Promise<void>>();
   private readonly refsByPage = new WeakMap<Page, Map<string, BrowseRef>>();
+  private readonly snapshotRevByPage = new WeakMap<Page, number>();
+  private readonly baselinesByPage = new WeakMap<
+    Page,
+    Map<number, SnapshotBaseline<BrowseSnapshotResult["refs"][number]>>
+  >();
   private refSequence = 0;
   private readonly nodes = new WeakMap<BrowseRef, ElementHandle>();
   private readonly statusByPage = new WeakMap<Page, number | null>();
@@ -806,16 +837,212 @@ export class BrowseSession {
         );
         await append(child, index + 1);
       }
+      let shadowCoverage: ShadowCoverage | undefined;
+      if (options.shadow === "open") {
+        const shadowRes = await observeOpenShadow(page, {
+          scope: options.scope,
+          timeout: Math.min(2_000, deadline.timeout()),
+        });
+        shadowCoverage = shadowRes.coverage;
+        if (shadowRes.controls.length) {
+          const shadowCounts = new Map<string, number>();
+          const shadowLines: string[] = [];
+          for (const ctrl of shadowRes.controls) {
+            const group = JSON.stringify([ctrl.hostPath, ctrl.role, ctrl.name]);
+            const nth = shadowCounts.get(group) ?? 0;
+            shadowCounts.set(group, nth + 1);
+            const entry: BrowseRef = {
+              epoch: observation.epoch,
+              role: ctrl.role,
+              name: ctrl.name,
+              ...(ctrl.url ? { url: ctrl.url } : {}),
+              scope: options.scope,
+              ref: "",
+              nth,
+              readOnly: true,
+              shadow: true,
+              hostPath: ctrl.hostPath,
+            };
+            const shadowKey = JSON.stringify([
+              entry.epoch,
+              entry.scope,
+              entry.role,
+              entry.name,
+              entry.nth,
+              entry.url,
+              entry.hostPath,
+            ]);
+            const prior = [...previous.values()].find(
+              (r) =>
+                r.shadow &&
+                JSON.stringify([
+                  r.epoch,
+                  r.scope,
+                  r.role,
+                  r.name,
+                  r.nth,
+                  r.url,
+                  r.hostPath,
+                ]) === shadowKey,
+            );
+            const ref = (entry.ref = prior?.ref ?? "@e" + ++this.refSequence);
+            next.set(ref, entry);
+            const { epoch: _, frameSelector: __, ...visible } = entry;
+            refs.push(visible);
+            shadowLines.push(
+              ref +
+                " [" +
+                entry.role +
+                "]" +
+                (entry.name ? " " + JSON.stringify(entry.name) : "") +
+                (entry.url ? " -> " + entry.url : "") +
+                ` (shadow: ${ctrl.hostPath})`,
+            );
+          }
+          sections.push(
+            `[shadow open: ${shadowCoverage.rootsVisited} root(s), ${shadowCoverage.controlsFound} control(s)]`,
+          );
+          sections.push(shadowLines.join("\n"));
+        }
+      }
       checkEpoch(page, observation.epoch);
       deadline.assertNotExpired();
       this.refsByPage.set(page, next);
       this.disposeRefs(previous);
+
+      const fullTree = sections.join("\n");
+      const fullRefs = refs;
+      const optionsKey = JSON.stringify({
+        scope: options.scope ?? null,
+        interactiveOnly: Boolean(options.interactiveOnly),
+        shadow: options.shadow ?? "none",
+      });
+      const isPreview =
+        options.find !== undefined ||
+        options.depth !== undefined ||
+        options.maxRefs !== undefined;
+
+      let baselines = this.baselinesByPage.get(page);
+      if (!baselines) {
+        baselines = new Map();
+        this.baselinesByPage.set(page, baselines);
+      }
+
+      const wantDelta = Boolean(options.delta) || options.since !== undefined;
+      if (wantDelta && !isPreview) {
+        let base:
+          SnapshotBaseline<BrowseSnapshotResult["refs"][number]> | undefined;
+        if (options.since !== undefined) {
+          base = baselines.get(options.since);
+        } else {
+          for (const candidate of [...baselines.values()].reverse()) {
+            if (
+              candidate.epoch === observation.epoch &&
+              candidate.optionsKey === optionsKey
+            ) {
+              base = candidate;
+              break;
+            }
+          }
+        }
+        if (
+          base &&
+          base.epoch === observation.epoch &&
+          base.optionsKey === optionsKey
+        ) {
+          const nextRev = (this.snapshotRevByPage.get(page) ?? 0) + 1;
+          const computed = computeSnapshotDelta(base, {
+            revision: nextRev,
+            tree: fullTree,
+            refs: fullRefs,
+          });
+          if (computed.mode === "unchanged") {
+            return {
+              url: page.url(),
+              title,
+              epoch: observation.epoch,
+              revision: base.revision,
+              baseRevision: base.revision,
+              mode: "unchanged",
+              tree: "",
+              refs: [],
+              ...(shadowCoverage ? { shadowCoverage } : {}),
+            };
+          }
+          if (computed.mode === "delta" && computed.delta) {
+            this.snapshotRevByPage.set(page, nextRev);
+            baselines.set(nextRev, {
+              revision: nextRev,
+              epoch: observation.epoch,
+              optionsKey,
+              tree: fullTree,
+              refs: fullRefs,
+            });
+            while (baselines.size > 5) {
+              const oldest = baselines.keys().next().value;
+              if (oldest !== undefined) baselines.delete(oldest);
+            }
+            return {
+              url: page.url(),
+              title,
+              epoch: observation.epoch,
+              revision: nextRev,
+              baseRevision: base.revision,
+              mode: "delta",
+              tree: computed.delta.treeChange.insertedLines.join("\n"),
+              refs: computed.delta.upserts,
+              delta: computed.delta,
+              ...(shadowCoverage ? { shadowCoverage } : {}),
+            };
+          }
+        }
+      }
+
+      let outTree = fullTree;
+      let outRefs = fullRefs;
+      let omittedRefs: number | undefined;
+      if (options.depth !== undefined) {
+        outTree = clipTreeDepth(outTree, options.depth);
+      }
+      if (options.find !== undefined) {
+        const filtered = filterSnapshotByQuery(outTree, outRefs, options.find);
+        outTree = filtered.tree;
+        outRefs = filtered.refs;
+      }
+      if (options.maxRefs !== undefined) {
+        const capped = capSnapshotRefs(outRefs, options.maxRefs);
+        outRefs = capped.refs;
+        if (capped.omittedRefs > 0) omittedRefs = capped.omittedRefs;
+      }
+
+      const revision = isPreview
+        ? (this.snapshotRevByPage.get(page) ?? 0)
+        : (this.snapshotRevByPage.get(page) ?? 0) + 1;
+      if (!isPreview) {
+        this.snapshotRevByPage.set(page, revision);
+        baselines.set(revision, {
+          revision,
+          epoch: observation.epoch,
+          optionsKey,
+          tree: fullTree,
+          refs: fullRefs,
+        });
+        while (baselines.size > 5) {
+          const oldest = baselines.keys().next().value;
+          if (oldest !== undefined) baselines.delete(oldest);
+        }
+      }
+
       return {
         url: page.url(),
         title,
         epoch: observation.epoch,
-        tree: sections.join("\n"),
-        refs,
+        revision,
+        mode: "full",
+        tree: outTree,
+        refs: outRefs,
+        ...(omittedRefs !== undefined ? { omittedRefs } : {}),
+        ...(shadowCoverage ? { shadowCoverage } : {}),
       };
     } catch (error) {
       this.disposeRefs(next);
@@ -1195,15 +1422,21 @@ export class BrowseSession {
   }
 
   async read(options: BrowseReadOptions = {}): Promise<PageRead> {
+    if (options.stripDataUri && options.format === "rawHtml") {
+      throw new ObxError(
+        "INVALID_OPTION",
+        "Cannot combine --strip-data-uri with --format rawHtml",
+      );
+    }
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
+    const captureOpts = {
+      preserveRaw: options.format === "rawHtml",
+      stripDataUri: options.stripDataUri,
+    };
     let doc: Awaited<ReturnType<typeof capture>>;
     try {
-      doc = await capture(
-        page,
-        { preserveRaw: options.format === "rawHtml" },
-        deadline,
-      );
+      doc = await capture(page, captureOpts, deadline);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
@@ -1217,11 +1450,7 @@ export class BrowseSession {
           timeout: Math.min(5_000, deadline.timeout()),
         })
         .catch(() => {});
-      doc = await capture(
-        page,
-        { preserveRaw: options.format === "rawHtml" },
-        deadline,
-      );
+      doc = await capture(page, captureOpts, deadline);
     }
     validateUrl(doc.url, this.allowPrivate);
     return deadline.run(() =>
@@ -1240,6 +1469,7 @@ export class BrowseSession {
           query: options.query,
           onlyMainContent: !options.full,
           redactPII: options.redactPII,
+          sanitize: options.sanitize,
           format: options.format,
           includeTables: options.tables,
           includeMicrodata: options.microdata,

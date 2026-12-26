@@ -40,11 +40,19 @@ const browseFlags = {
   all: bool,
   scope: str,
   interactive: bool,
+  delta: bool,
+  since: str,
+  find: str,
+  depth: str,
+  "max-refs": str,
+  shadow: str,
   "no-heal": bool,
   force: bool,
   query: str,
   full: bool,
   "redact-pii": bool,
+  "strip-data-uri": bool,
+  sanitize: str,
   format: str,
   tables: bool,
   microdata: bool,
@@ -65,8 +73,26 @@ const commandFlags: Record<string, string[]> = {
   act: ["dry-run"],
   open: ["no-warmup"],
   close: ["all"],
-  snapshot: ["scope", "interactive"],
-  read: ["query", "full", "redact-pii", "format", "tables", "microdata"],
+  snapshot: [
+    "scope",
+    "interactive",
+    "delta",
+    "since",
+    "find",
+    "depth",
+    "max-refs",
+    "shadow",
+  ],
+  read: [
+    "query",
+    "full",
+    "redact-pii",
+    "strip-data-uri",
+    "sanitize",
+    "format",
+    "tables",
+    "microdata",
+  ],
   shot: ["full-page", "selector", "pdf", "ref"],
   recon: ["limit"],
   click: ["force", "no-heal"],
@@ -84,9 +110,9 @@ Subcommands:
   sessions                            List live browse sessions
   tabs [list|new [url]|switch <idx>|close [idx]]
                                       Manage tabs in the active session
-  snapshot [--scope CSS] [--interactive] [--timeout ms]
-                                      ARIA snapshot with @eN refs; child frames are read-only
-  read [--query Q] [--full] [--redact-pii] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
+  snapshot [--scope CSS] [--interactive] [--delta] [--since REV] [--find Q] [--depth N] [--max-refs N] [--shadow open|none] [--timeout ms]
+                                      Revisioned ARIA snapshot with @eN refs; child frames & open shadow roots are read-only
+  read [--query Q] [--full] [--redact-pii] [--strip-data-uri] [--sanitize off|mark|strip] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
                                       Compile page via Two-Gear Compiler
   recon [--limit N]                   Inspect live network requests, API endpoints, console logs, and errors
   shot [-o PATH] [--full-page] [--ref @eN | --selector CSS] [--pdf]
@@ -409,20 +435,38 @@ export async function run(args: string[]) {
         scope: f.scope,
         interactiveOnly: Boolean(f.interactive),
         timeout: timeoutMs,
+        delta: f.delta ? true : undefined,
+        since: number(f.since, "since", 1),
+        find: f.find,
+        depth: number(f.depth, "depth", 0),
+        maxRefs: number(f["max-refs"], "max-refs", 1),
+        shadow: choice(f.shadow, ["open", "none"]),
       })) as BrowseSnapshotResult;
+      const text =
+        data.mode === "unchanged"
+          ? `[unchanged rev=${data.revision}]`
+          : data.mode === "delta" && data.delta
+            ? `[delta rev=${data.baseRevision}->${data.revision} +${data.delta.upserts.length} -${data.delta.removedRefs.length}]\n${data.tree}`
+            : data.tree;
       return {
         data,
-        text: await present(data.tree, f),
+        text: await present(text, f),
       };
     }
 
     case "read": {
       if (rest.length) usage("obx browse read takes no positional arguments");
+      const fmt = format(f.format);
+      const sanitize = choice(f.sanitize, ["off", "mark", "strip"]);
+      if (f["strip-data-uri"] && fmt === "rawHtml")
+        usage("Conflicting --strip-data-uri and --format rawHtml flags");
       const page = (await callSession(session, "read", {
         query: f.query,
         full: Boolean(f.full),
         redactPII: Boolean(f["redact-pii"]),
-        format: format(f.format),
+        stripDataUri: f["strip-data-uri"] ? true : undefined,
+        sanitize,
+        format: fmt,
         tables: Boolean(f.tables),
         microdata: Boolean(f.microdata),
         timeoutMs,
@@ -454,6 +498,7 @@ export async function run(args: string[]) {
           tables: page.tables,
           microdata: page.microdata,
           redaction: page.redaction,
+          sanitization: page.sanitization,
         },
         text,
         warnings: page.compilerWarnings

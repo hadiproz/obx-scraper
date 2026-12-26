@@ -5,6 +5,7 @@ import type { CaptureOptions } from "../engine/capture";
 import type { ConnectionOptions } from "../engine/connection";
 import type { Schema } from "../content/structured";
 import type { Snapshot } from "../content/diff";
+import type { SanitizeMode } from "../content/sanitize";
 
 export interface RuntimeConfig extends ConnectionOptions, CaptureOptions {
   statePath?: string;
@@ -26,6 +27,7 @@ export interface ScrapeRequest
   contentSelector?: string;
   query?: string;
   redactPII?: boolean;
+  sanitize?: SanitizeMode;
   schema?: Schema;
   includeTables?: boolean;
   includeMicrodata?: boolean;

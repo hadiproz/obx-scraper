@@ -28,6 +28,22 @@ export {
 } from "./targets/observe";
 export type { Target } from "./targets/resolve";
 export {
+  observeOpenShadow,
+  type ShadowControl,
+  type ShadowCoverage,
+  type ShadowObserveOptions,
+} from "./targets/shadow";
+export {
+  computeSnapshotDelta,
+  computeTreeChange,
+  clipTreeDepth,
+  filterSnapshotByQuery,
+  capSnapshotRefs,
+  type SnapshotBaseline,
+  type SnapshotDelta,
+  type SnapshotTreeChange,
+} from "./browse/delta";
+export {
   compileHtml,
   type Block,
   type CompiledDocument,
@@ -41,6 +57,12 @@ export {
 export { evaluateQuality, type QualityInput } from "./content/quality";
 export { tokenize, scoreBM25, rankByBM25 } from "./content/bm25";
 export { extractHighlights, redactPII } from "./content/projections";
+export {
+  sanitizeText,
+  sanitizeProjection,
+  type SanitizeMode,
+  type SanitizeDiagnostics,
+} from "./content/sanitize";
 export {
   extractSchema,
   extractTables,
