@@ -403,6 +403,35 @@ test("BrowseSession achieves zero DOM mutations across snapshot, duplicate-role 
   }
 }, 20000);
 
+test("browse tracks link navigation, matches URL substrings, and accepts interactive snapshots", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/page");
+    await session.wait({ url: "/page", timeout: 1000 });
+    await session.wait({ url: "**/page", timeout: 1000 });
+    const snap = await session.act([{ kind: "snapshot", interactive: true }]);
+    expect(
+      (snap.steps[0] as { result: { tree: string } }).result.tree,
+    ).toContain("[link]");
+    const link = (await session.snapshot({ interactive: true })).refs.find(
+      (ref) => ref.name === "Next Page",
+    )!;
+    await session.click(link.ref);
+    await session.wait({ url: "/other", timeout: 2000 });
+    expect(session.url).toBe(site.origin + "/other");
+    expect((await session.back()).url).toBe(site.origin + "/page");
+    expect((await session.forward()).url).toBe(site.origin + "/other");
+    await expect(
+      session.snapshot({ interactive: true, interactiveOnly: false }),
+    ).rejects.toMatchObject({ code: "INVALID_OPTION" });
+  } finally {
+    await session.close();
+  }
+}, 15000);
+
 test("BrowseSession.act runs compound steps and enforces readOnly before any step executes", async () => {
   const session = new BrowseSession({
     allowPrivateNetwork: true,

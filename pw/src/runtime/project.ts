@@ -62,6 +62,23 @@ export async function project(
   const markdown = compiled?.markdown ?? source.markdown ?? "";
   const parsed = compiled ?? parseMarkdown(markdown);
   const text = parsed.text;
+  let nativeJson: unknown;
+  let nativeJsonParsed = false;
+  if (
+    format === "json" &&
+    !request.schema &&
+    /\bjson\b/i.test(source.contentType ?? "")
+  ) {
+    const body = rawHtml ?? markdown;
+    if (body.trim()) {
+      try {
+        nativeJson = JSON.parse(body);
+        nativeJsonParsed = true;
+      } catch {
+        // Keep the existing metadata projection for invalid JSON bodies.
+      }
+    }
+  }
   const structured =
     request.schema || request.includeTables || request.includeMicrodata
       ? (await import("linkedom")).parseHTML(rawHtml ?? "").document
@@ -109,16 +126,18 @@ export async function project(
         : new TextEncoder().encode(markdown).length,
     structural: media
       ? media.length > 0
-      : stage === "metadata"
-        ? !!(
-            title ||
-            metadata.description ||
-            metadata.jsonLd?.length ||
-            Object.keys(metadata.openGraph ?? {}).length
-          )
-        : stage === "html"
-          ? !!parsed.html.trim()
-          : !!rawHtml?.match(/<[a-z][^>]*>/i),
+      : nativeJsonParsed
+        ? true
+        : stage === "metadata"
+          ? !!(
+              title ||
+              metadata.description ||
+              metadata.jsonLd?.length ||
+              Object.keys(metadata.openGraph ?? {}).length
+            )
+          : stage === "html"
+            ? !!parsed.html.trim()
+            : !!rawHtml?.match(/<[a-z][^>]*>/i),
   });
   const highlights =
     request.query === undefined
@@ -132,7 +151,11 @@ export async function project(
       : undefined;
   const json =
     schema?.data ??
-    (format === "json" ? { metadata, tables, microdata } : undefined);
+    (format === "json"
+      ? nativeJsonParsed
+        ? nativeJson
+        : { metadata, tables, microdata }
+      : undefined);
   let content: Projection &
     Pick<AcquiredSource, "title" | "text" | "rawHtml" | "markdown"> = {
     title,

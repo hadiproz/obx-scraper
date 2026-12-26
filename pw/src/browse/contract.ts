@@ -45,6 +45,7 @@ const steps = {
   snapshot: {
     scope: optional(text),
     interactiveOnly: bool,
+    interactive: bool,
     timeout,
     delta: bool,
     since: optional(integer(1)),

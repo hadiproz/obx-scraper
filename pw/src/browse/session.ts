@@ -78,6 +78,7 @@ export interface BrowseRef {
 export interface BrowseSnapshotOptions {
   scope?: string;
   interactiveOnly?: boolean;
+  interactive?: boolean;
   timeout?: number;
   delta?: boolean;
   since?: number;
@@ -472,6 +473,7 @@ export class BrowseSession {
     Page,
     { entries: string[]; index: number }
   >();
+  private readonly suppressedHistoryPages = new WeakSet<Page>();
   private tabSequence = 0;
   private refSequence = 0;
   private readonly nodes = new WeakMap<BrowseRef, ElementHandle>();
@@ -650,6 +652,23 @@ export class BrowseSession {
     const tabId = "t" + ++this.tabSequence;
     this.tabIdByPage.set(page, tabId);
     this.historyByPage.set(page, { entries: [], index: -1 });
+    page.on("framenavigated", (frame) => {
+      if (frame !== page.mainFrame() || this.suppressedHistoryPages.has(page))
+        return;
+      const nextUrl = frame.url();
+      if (!/^https?:\/\//i.test(nextUrl)) return;
+      try {
+        validateUrl(nextUrl, this.allowPrivate);
+      } catch {
+        return;
+      }
+      const hist = this.historyByPage.get(page);
+      if (!hist || hist.entries[hist.index] === nextUrl) return;
+      hist.entries.splice(hist.index + 1);
+      hist.entries.push(nextUrl);
+      if (hist.entries.length > 200) hist.entries.shift();
+      hist.index = hist.entries.length - 1;
+    });
     this.refsByPage.set(page, new Map());
     this.statusByPage.set(page, null);
     this.pages.push(page);
@@ -746,10 +765,12 @@ export class BrowseSession {
     const url = validateUrl(input, this.allowPrivate);
     await resolveTarget(url, this.allowPrivate, deadline);
     const response = await deadline.run(() =>
-      page.goto(url.href, {
-        timeout: deadline.timeout(),
-        waitUntil: "load",
-      }),
+      this.withSuppressedHistory(page, () =>
+        page.goto(url.href, {
+          timeout: deadline.timeout(),
+          waitUntil: "load",
+        }),
+      ),
     );
     const status = response?.status() ?? null;
     this.statusByPage.set(page, status);
@@ -763,18 +784,22 @@ export class BrowseSession {
     ) {
       const origin = url.origin;
       await deadline.run(() =>
-        page.goto(`${origin}/`, {
-          timeout: Math.min(3000, deadline.timeout()),
-          waitUntil: "domcontentloaded",
-        }),
+        this.withSuppressedHistory(page, () =>
+          page.goto(`${origin}/`, {
+            timeout: Math.min(3000, deadline.timeout()),
+            waitUntil: "domcontentloaded",
+          }),
+        ),
       );
       await deadline.run(() => Bun.sleep(250));
       const retry = await deadline.run(() =>
-        page.goto(url.href, {
-          timeout: deadline.timeout(),
-          waitUntil: "load",
-          referer: `${origin}/`,
-        }),
+        this.withSuppressedHistory(page, () =>
+          page.goto(url.href, {
+            timeout: deadline.timeout(),
+            waitUntil: "load",
+            referer: `${origin}/`,
+          }),
+        ),
       );
       this.statusByPage.set(page, retry?.status() ?? null);
     }
@@ -819,7 +844,9 @@ export class BrowseSession {
     const url = validateUrl(targetUrl, this.allowPrivate);
     await resolveTarget(url, this.allowPrivate, deadline);
     const response = await deadline.run(() =>
-      page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+      this.withSuppressedHistory(page, () =>
+        page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+      ),
     );
     hist.index -= 1;
     const status = response?.status() ?? null;
@@ -853,7 +880,9 @@ export class BrowseSession {
     const url = validateUrl(targetUrl, this.allowPrivate);
     await resolveTarget(url, this.allowPrivate, deadline);
     const response = await deadline.run(() =>
-      page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+      this.withSuppressedHistory(page, () =>
+        page.goto(url.href, { timeout: deadline.timeout(), waitUntil: "load" }),
+      ),
     );
     hist.index += 1;
     const status = response?.status() ?? null;
@@ -874,7 +903,9 @@ export class BrowseSession {
     const deadline = this.budget(options.timeoutMs);
     const page = this.activePage();
     const response = await deadline.run(() =>
-      page.reload({ timeout: deadline.timeout(), waitUntil: "load" }),
+      this.withSuppressedHistory(page, () =>
+        page.reload({ timeout: deadline.timeout(), waitUntil: "load" }),
+      ),
     );
     const status = response?.status() ?? null;
     this.statusByPage.set(page, status);
@@ -888,6 +919,15 @@ export class BrowseSession {
       title,
       status,
     };
+  }
+
+  private async withSuppressedHistory<T>(page: Page, action: () => Promise<T>) {
+    this.suppressedHistoryPages.add(page);
+    try {
+      return await action();
+    } finally {
+      this.suppressedHistoryPages.delete(page);
+    }
   }
 
   private resolveTabIndex(indexOrId: number | string): number {
@@ -1005,6 +1045,19 @@ export class BrowseSession {
   async snapshot(
     options: BrowseSnapshotOptions = {},
   ): Promise<BrowseSnapshotResult> {
+    if (
+      options.interactiveOnly !== undefined &&
+      options.interactive !== undefined &&
+      options.interactiveOnly !== options.interactive
+    ) {
+      throw new ObxError(
+        "INVALID_OPTION",
+        "interactive and interactiveOnly must agree when both are provided",
+      );
+    }
+    const interactiveOnly = Boolean(
+      options.interactiveOnly ?? options.interactive,
+    );
     const deadline = this.budget(options.timeout);
     const page = this.activePage();
     const observation = await observePage(page, {
@@ -1074,7 +1127,7 @@ export class BrowseSession {
             (entry.url ? " -> " + entry.url : ""),
         );
       }
-      sections.push((options.interactiveOnly ? compact : lines).join("\n"));
+      sections.push((interactiveOnly ? compact : lines).join("\n"));
     };
     try {
       await append(observation);
@@ -1905,7 +1958,13 @@ export class BrowseSession {
           .waitFor({ state: "hidden", timeout: deadline.timeout() });
       }
       if (url !== undefined) {
-        await page.waitForURL(url, { timeout: deadline.timeout() });
+        await page.waitForURL(
+          url.includes("*")
+            ? url
+            : (candidate) =>
+                candidate.href === url || candidate.href.includes(url),
+          { timeout: deadline.timeout() },
+        );
       }
     });
     return { ok: true as const, url: page.url() };

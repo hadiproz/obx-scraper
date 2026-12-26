@@ -17,6 +17,52 @@ import {
 } from "../src";
 import { redactUrlPII } from "../src/content/projections";
 
+test("JSON format projects native JSON while preserving HTML and empty-body behavior", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/json")
+        return Response.json({ answer: 42, contact: "reader@example.org" });
+      if (path === "/empty") return new Response(null, { status: 204 });
+      if (path === "/plain-empty")
+        return new Response("", { headers: { "content-type": "text/plain" } });
+      return new Response(
+        "<html><head><title>HTML title</title></head><body><main>Readable HTML content.</main></body></html>",
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const runtime = createRuntime({ allowPrivateNetwork: true });
+  const base = server.url.href;
+  try {
+    const native = await runtime.scrape({
+      url: base + "json",
+      format: "json",
+      redactPII: true,
+    });
+    expect(native.state).toBe("ok");
+    expect(native.content.json).toEqual({
+      answer: 42,
+      contact: "[REDACTED_EMAIL]",
+    });
+    for (const path of ["empty", "plain-empty"]) {
+      const empty = await runtime.scrape({ url: base + path, format: "json" });
+      expect(empty.quality?.reason).toBe("EMPTY_STRUCTURE");
+    }
+    const html = await runtime.scrape({ url: base + "html", format: "json" });
+    expect(html.content.json).toMatchObject({
+      metadata: { title: "HTML title" },
+    });
+    expect(html.content.json).toHaveProperty("tables");
+    expect(html.content.json).toHaveProperty("microdata");
+  } finally {
+    await runtime.close();
+    server.stop(true);
+  }
+});
+
 test("source floors, HTTP density boundaries and independent projection provenance", () => {
   for (const [stage, min] of [
     ["markdown-probe", 60],

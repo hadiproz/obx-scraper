@@ -280,12 +280,14 @@ export async function acquireHttp(
   let custom = options.headers;
   let refreshed = false;
   const accept =
-    options.preferHtml ||
-    options.format === "html" ||
-    options.format === "rawHtml" ||
-    options.format === "json"
-      ? "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"
-      : MARKDOWN_ACCEPT;
+    options.format === "json" && !options.preferHtml
+      ? "application/json, text/html;q=0.9, application/xhtml+xml;q=0.8, */*;q=0.1"
+      : options.preferHtml ||
+          options.format === "html" ||
+          options.format === "rawHtml" ||
+          options.format === "json"
+        ? "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"
+        : MARKDOWN_ACCEPT;
   while (true) {
     const headers = new Headers(custom);
     const hop = await followRedirects(
