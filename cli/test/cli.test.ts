@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRuntime, StateDatabase } from "@obx/core";
@@ -32,6 +32,7 @@ const server = Bun.serve({
     switch (pathname) {
       case "/403":
       case "/429":
+      case "/500":
       case "/503":
         return new Response("busy", { status: Number(pathname.slice(1)) });
       case "/mcp":
@@ -379,6 +380,41 @@ test("out-dir emits only compact manifests for batch and crawl", async () => {
     }
   }
 });
+test("failed get preserves existing output unless inspection or JSON is requested", async () => {
+  const file = join(root, "sentinel.txt");
+  await Bun.write(file, "keep me");
+  const get = (url: string, ...args: string[]) =>
+    cli(["get", url, "--http", "--allow-private-network", "-o", file, ...args]);
+  for (const [url, exit] of [
+    ["http://127.0.0.1:1/", 1],
+    [base + "/500", 3],
+    [base + "/tiny", 3],
+  ] as const) {
+    expect((await get(url)).exit).toBe(exit);
+    expect(await Bun.file(file).text()).toBe("keep me");
+  }
+  expect((await get(base + "/tiny", "--inspect")).exit).toBe(3);
+  expect(await Bun.file(file).text()).toContain("small");
+  expect((await get(base + "/500", "--json")).exit).toBe(3);
+  expect(await Bun.file(file).json()).toMatchObject({
+    ok: false,
+    error: { code: "HTTP_ERROR" },
+  });
+});
+test("failed output rename removes the staged file", async () => {
+  const dir = mkdtempSync(join(root, "rename-"));
+  const target = mkdtempSync(join(dir, "directory-"));
+  const before = readdirSync(dir);
+  const result = await cli([
+    "get",
+    base,
+    "--allow-private-network",
+    "-o",
+    target,
+  ]);
+  expect(result.exit).toBe(1);
+  expect(readdirSync(dir)).toEqual(before);
+});
 test("-o follows the serializer and preserves binary get downloads", async () => {
   for (const command of ["get", "batch", "crawl", "map", "search"]) {
     const file = join(root, `${command}-envelope.json`);
@@ -593,8 +629,8 @@ test("NDJSON batch acknowledges each receipt only after its file and event are w
             .trim()
             .split("\n")
             .map((line) => JSON.parse(line));
-          expect(events).toHaveLength(++delivered);
-          const event = events.at(-1)!;
+          expect(events.at(-1).type).toBe("summary");
+          const event = events[delivered++];
           expect(event.recordId).toBe(recordId);
           expect(JSON.parse(readFileSync(event.file, "utf8")).recordId).toBe(
             recordId,

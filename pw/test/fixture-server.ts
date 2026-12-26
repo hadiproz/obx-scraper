@@ -70,13 +70,18 @@ export function fixtureServer() {
         case "/double":
           return html('<meta http-equiv="refresh" content="0;url=/refresh">');
         case "/docs/direct.md":
-        case "/en/docs/indexed.md":
+        case "/docs/indexed.mdx":
+        case "/archive/docs/guide.md":
           return new Response(
             `# ${path}\nA Markdown document from the fixture.`,
             { headers: { "content-type": "text/markdown" } },
           );
         case "/llms.txt":
-          return new Response("[Indexed](/en/docs/indexed.md)");
+          return new Response(
+            "[Indexed](/docs/indexed.mdx)\n[Old](/archive/docs/guide.md)",
+          );
+        case "/docs/guide":
+          return html("Current guide");
         case "/negotiate":
         case "/docs/direct":
           return request.headers.get("accept")?.startsWith("text/markdown")

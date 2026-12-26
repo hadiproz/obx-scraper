@@ -13,7 +13,7 @@ import {
   withRuntime,
 } from "../lib/args";
 import { pageExit } from "../lib/exit";
-import { usage } from "../lib/out";
+import { usage, writeOutput } from "../lib/out";
 import { pageData, present, stringify } from "../lib/present";
 
 const options = {
@@ -95,13 +95,13 @@ export async function run(args: string[]) {
     const exit = pageExit(result);
     const { snapshot, payload, diff, tables, microdata } = result.content;
     const data = pageData(result, !!f.inspect);
-    let text = "";
+    let text: string | undefined;
     if (result.ok && f["save-baseline"] && snapshot)
       await Bun.write(f["save-baseline"], stringify(snapshot));
     if (result.ok || f.inspect) {
       if (payload instanceof Uint8Array) {
         if (!f.out && !f.json) usage("Binary output requires -o");
-        if (f.out) await Bun.write(f.out, payload);
+        if (f.out) await writeOutput(f.out, payload);
       } else
         text = await present(
           stringify(

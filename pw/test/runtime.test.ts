@@ -48,6 +48,69 @@ test("transport failures expose only curated causes, including wrapped errors", 
   );
 });
 
+test("HTTP decoding honors BOM, header and HTML charset precedence and reports data loss", async () => {
+  let body = new Uint8Array();
+  let type = "";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(body, { headers: { "content-type": type } }),
+  });
+  const runtime = createRuntime(local);
+  const read = (bytes: number[], contentType: string) => {
+    body = Uint8Array.from(bytes);
+    type = contentType;
+    return runtime.scrape({ url: server.url.href, httpOnly: true });
+  };
+  try {
+    for (const [label, bytes, expected] of [
+      ["Shift_JIS", [0x93, 0xfa, 0x96, 0x7b], "日本"],
+      ["ISO-8859-1", [0x63, 0x61, 0x66, 0xe9], "café"],
+    ] as const) {
+      for (const [type, meta] of [
+        [`text/html; charset="${label}"`, '<meta charset="utf-8">'],
+        ["text/html", `<meta charset="${label}">`],
+        [
+          "text/html",
+          `<meta content="text/html; charset=${label}" http-equiv="Content-Type">`,
+        ],
+      ]) {
+        const result = await read(
+          [
+            ...Buffer.from(`<html><head>${meta}</head><body><main>`),
+            ...bytes,
+            ...Buffer.from("</main></body></html>"),
+          ],
+          type,
+        );
+        expect(result.content.rawHtml).toContain(`<main>${expected}</main>`);
+        expect(result.content.rawHtml).not.toContain("\uFFFD");
+      }
+    }
+    for (const bytes of [
+      [0xef, 0xbb, 0xbf, 0xc3, 0xa9],
+      [0xff, 0xfe, 0xe9, 0],
+      [0xfe, 0xff, 0, 0xe9],
+    ]) {
+      expect(
+        (await read(bytes, "text/plain; charset=Shift_JIS")).content.text,
+      ).toBe("é");
+    }
+    const unsupported = await read(
+      [0xc3, 0xa9],
+      "text/plain; charset=unknown-test",
+    );
+    expect(unsupported.content.text).toBe("é");
+    expect(unsupported.warnings.join()).toContain("Unsupported charset");
+    expect((await read([0xff], "text/plain")).warnings.join()).toContain(
+      "Lossy decoding",
+    );
+  } finally {
+    server.stop(true);
+    await runtime.close();
+  }
+});
+
 test("static, invalid and oversized requests finish without spawning a browser", async () => {
   const runtime = createRuntime(local);
   try {

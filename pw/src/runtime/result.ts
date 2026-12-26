@@ -96,6 +96,7 @@ export function outcome(
     warnings.push(source.quality.reason ?? "SOURCE_TRUNCATED");
   else if (source?.quality.state === "partial" && source.quality.reason)
     warnings.push(source.quality.reason);
+  if (source?.decodingWarnings) warnings.push(...source.decodingWarnings);
   if (source?.compilerWarnings?.length)
     warnings.push(...source.compilerWarnings);
   const state =

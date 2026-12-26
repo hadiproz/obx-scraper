@@ -15,6 +15,7 @@ export interface AcquiredSource {
   transportBytes: number | null;
   documentBytes: number | null;
   truncated: boolean;
+  decodingWarnings?: string[];
   text: string;
   rawHtml?: string;
   markdown?: string;

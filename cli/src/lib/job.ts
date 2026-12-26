@@ -17,6 +17,7 @@ export async function collect(
   const states: ScrapeResult["state"][] = [];
   const recordIds: string[] = [];
   const sink = flags.ndjson ? await eventSink(flags.out) : undefined;
+  let complete = false;
   try {
     for await (const item of job) {
       const page = {
@@ -44,8 +45,10 @@ export async function collect(
       states.push(page.state);
       if (sink) {
         await sink.write({ type: "item", runId: job.runId, ...projected });
-        // A receipt is delivered only after both its file and event reach the sink.
-        if ("index" in item) job.ack(item.recordId);
+        if ("index" in item) {
+          if (flags.out) recordIds.push(item.recordId);
+          else job.ack(item.recordId);
+        }
       } else {
         items.push(projected);
         if ("index" in item) recordIds.push(item.recordId);
@@ -91,6 +94,7 @@ export async function collect(
         exit,
         error,
       });
+      complete = true;
       return { data: null, exit, streamed: true };
     }
     const data = {
@@ -135,8 +139,12 @@ export async function collect(
       exit: output.exit,
       error: output.error,
     });
+    complete = true;
     return { ...output, streamed: true };
   } finally {
-    await sink?.close();
+    if (sink) {
+      await sink.close(complete);
+      if (complete) for (const id of recordIds) job.ack(id);
+    }
   }
 }

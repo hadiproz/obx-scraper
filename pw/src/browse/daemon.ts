@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -83,11 +84,12 @@ function removeFile(path: string) {
 }
 
 function pidAlive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -138,6 +140,7 @@ function sendRpc(
       JSON.stringify({ id, method, params } satisfies RpcRequest) + "\n";
     let settled = false;
     let buffer = "";
+    const decoder = new TextDecoder();
     let socketRef: { end(): void } | undefined;
 
     const timer = setTimeout(() => {
@@ -169,7 +172,7 @@ function sendRpc(
           flushSocket(socket);
         },
         data(_socket, chunk) {
-          buffer += Buffer.from(chunk).toString("utf8");
+          buffer += decoder.decode(chunk, { stream: true });
           const nl = buffer.indexOf("\n");
           if (nl === -1) return;
           const line = buffer.slice(0, nl).trim();
@@ -223,10 +226,35 @@ async function pingSocket(socketPath: string, timeoutMs = 500) {
       pid?: number;
       url?: string | null;
     };
-    return result?.pong ? result : null;
-  } catch {
-    return null;
+    return result?.pong ? result : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // Only a missing or refused socket proves there is no listener.
+    return code === "ECONNREFUSED" || code === "ENOENT" ? null : undefined;
   }
+}
+
+async function sessionHealth(
+  socketPath: string,
+  metaPath: string,
+  timeout: number,
+) {
+  const pong = existsSync(socketPath)
+    ? await pingSocket(socketPath, timeout)
+    : null;
+  let meta: SessionMeta | undefined;
+  try {
+    const saved = JSON.parse(readFileSync(metaPath, "utf8")) as SessionMeta;
+    if (pidAlive(saved.pid)) meta = saved;
+  } catch {
+    // Metadata can be absent during startup.
+  }
+  const stale = pong === null && !meta;
+  if (stale) {
+    removeFile(socketPath);
+    removeFile(metaPath);
+  }
+  return { pong, meta, stale };
 }
 
 export async function runBrowseDaemon(config: DaemonConfig) {
@@ -235,7 +263,6 @@ export async function runBrowseDaemon(config: DaemonConfig) {
     sessionDir(config.sessionDir),
   );
   ensureSessionDir(dir);
-  removeFile(socketPath);
 
   const idleTimeoutSec =
     config.idleTimeoutSec !== undefined &&
@@ -406,30 +433,43 @@ export async function runBrowseDaemon(config: DaemonConfig) {
   }
 
   let queue = Promise.resolve();
-  const buffers = new WeakMap<object, string>();
+  const buffers = new WeakMap<object, { text: string; decoder: TextDecoder }>();
 
   listener = Bun.listen({
     unix: socketPath,
     socket: {
       open(socket) {
-        buffers.set(socket, "");
+        buffers.set(socket, { text: "", decoder: new TextDecoder() });
       },
       drain(socket) {
         flushSocket(socket);
       },
       data(socket, chunk) {
-        const next =
-          (buffers.get(socket) ?? "") + Buffer.from(chunk).toString("utf8");
+        const state = buffers.get(socket)!;
+        const next = state.text + state.decoder.decode(chunk, { stream: true });
         const lines = next.split("\n");
-        buffers.set(socket, lines.pop() ?? "");
+        state.text = lines.pop() ?? "";
         for (const raw of lines) {
           const line = raw.trim();
           if (!line) continue;
-          queue = queue.then(async () => {
-            let id = "";
+          let req: RpcRequest;
+          try {
+            req = JSON.parse(line) as RpcRequest;
+            if (!req) throw new Error();
+          } catch {
+            writeSocket(
+              socket,
+              JSON.stringify({
+                id: "",
+                ok: false,
+                error: { code: "PROTOCOL_ERROR", message: "Malformed request" },
+              }) + "\n",
+            );
+            continue;
+          }
+          const respond = async () => {
+            const id = req.id ?? "";
             try {
-              const req = JSON.parse(line) as RpcRequest;
-              id = req.id ?? "";
               const result = await dispatch(req.method, req.params ?? {});
               const response: RpcResponse = { id, ok: true, result };
               writeSocket(socket, JSON.stringify(response) + "\n");
@@ -445,7 +485,9 @@ export async function runBrowseDaemon(config: DaemonConfig) {
               };
               writeSocket(socket, JSON.stringify(response) + "\n");
             }
-          });
+          };
+          if (req.method === "ping") void respond();
+          else queue = queue.then(respond);
         }
       },
       close(socket) {
@@ -475,10 +517,8 @@ export async function runBrowseDaemon(config: DaemonConfig) {
 
 async function spawnDaemon(name: string, options: DaemonStartOptions) {
   const dir = sessionDir(options.sessionDir);
-  const { socketPath, metaPath } = sessionPaths(name, dir);
+  const { socketPath } = sessionPaths(name, dir);
   ensureSessionDir(dir);
-  removeFile(socketPath);
-  removeFile(metaPath);
 
   const entryPath = resolve(import.meta.dir, "daemon-entry.ts");
   const config: DaemonConfig = {
@@ -533,10 +573,13 @@ export async function callSession(
     startOptions?.timeoutMs ??
     30_000;
 
-  let alive = existsSync(socketPath) ? await pingSocket(socketPath, 400) : null;
-  if (!alive) {
-    removeFile(socketPath);
-    removeFile(metaPath);
+  const { pong, stale } = await sessionHealth(socketPath, metaPath, 400);
+  if (!pong) {
+    if (!stale)
+      throw new ObxError(
+        "SESSION_BUSY",
+        `Session "${name}" is busy or unavailable`,
+      );
     if (!startOptions) {
       throw new ObxError(
         "SESSION_NOT_FOUND",
@@ -544,8 +587,7 @@ export async function callSession(
       );
     }
     await spawnDaemon(name, startOptions);
-    alive = await pingSocket(socketPath, 500);
-    if (!alive)
+    if (!(await pingSocket(socketPath, 500)))
       throw new ObxError(
         "DAEMON_START_FAILED",
         `Session "${name}" did not respond after startup`,
@@ -571,33 +613,15 @@ export async function listSessions(
   for (const name of [...names].sort()) {
     if (!SESSION_NAME_RE.test(name)) continue;
     const { socketPath, metaPath } = sessionPaths(name, dir);
-    let meta: SessionMeta | null = null;
-    try {
-      meta = (await Bun.file(metaPath).json()) as SessionMeta;
-    } catch {
-      meta = null;
-    }
-    const pong = existsSync(socketPath)
-      ? await pingSocket(socketPath, 300)
-      : null;
-    if (pong && (!meta || pidAlive(meta.pid))) {
+    const { pong, meta } = await sessionHealth(socketPath, metaPath, 300);
+    if (pong || meta) {
       sessions.push({
         name,
-        pid: meta?.pid ?? pong.pid ?? 0,
+        pid: pong?.pid ?? meta?.pid ?? 0,
         createdAt: meta?.createdAt ?? "",
         idleTimeoutSec: meta?.idleTimeoutSec ?? 300,
-        url: pong.url ?? meta?.url ?? null,
+        url: pong?.url ?? meta?.url ?? null,
       });
-    } else {
-      if (meta?.pid && pidAlive(meta.pid)) {
-        try {
-          process.kill(meta.pid, "SIGTERM");
-        } catch {
-          // Ignore kill errors.
-        }
-      }
-      removeFile(socketPath);
-      removeFile(metaPath);
     }
   }
   return sessions;

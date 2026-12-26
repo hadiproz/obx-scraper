@@ -600,7 +600,79 @@ test("fast capture skips SVG/script bloat while preserving __NEXT_DATA__/ld+json
   }
 }, 20000);
 
-test("daemon Unix socket drains large (>512KB) RPC responses without timing out", async () => {
+test("daemon answers ping and lists sessions during a slow open while snapshot waits", async () => {
+  const started = Promise.withResolvers<void>();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch() {
+      started.resolve();
+      await Bun.sleep(2000);
+      return new Response("<html><body><button>Loaded</button></body></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    },
+  });
+  const options = { sessionDir: tempDir, allowPrivateNetwork: true };
+  try {
+    const opening = callSession(
+      "busy",
+      "open",
+      { url: server.url.href },
+      options,
+    );
+    await Promise.race([started.promise, opening]);
+    const start = performance.now();
+    const ping = (await callSession("busy", "ping", {}, options)) as {
+      pid: number;
+      pong: boolean;
+    };
+    expect(ping.pong).toBe(true);
+    expect(performance.now() - start).toBeLessThan(400);
+    expect(await listSessions(tempDir)).toMatchObject([
+      { name: "busy", pid: ping.pid },
+    ]);
+    const snapshot = callSession(
+      "busy",
+      "snapshot",
+      { interactiveOnly: true },
+      options,
+    );
+    const [, result] = await Promise.all([opening, snapshot]);
+    expect(result).toMatchObject({ tree: expect.stringContaining("Loaded") });
+    expect(await listSessions(tempDir)).toMatchObject([{ pid: ping.pid }]);
+  } finally {
+    server.stop(true);
+    await stopSession("busy", tempDir);
+  }
+}, 15000);
+
+test("a missed ping cannot evict a live daemon or replace its socket", async () => {
+  const options = { sessionDir: tempDir };
+  const { pid } = (await callSession("paused", "ping", {}, options)) as {
+    pid: number;
+  };
+  try {
+    process.kill(pid, "SIGSTOP");
+    try {
+      expect(await listSessions(tempDir)).toMatchObject([
+        { name: "paused", pid },
+      ]);
+      await expect(
+        callSession("paused", "ping", {}, options),
+      ).rejects.toMatchObject({ code: "SESSION_BUSY" });
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+    expect(await callSession("paused", "ping", {}, options)).toMatchObject({
+      pid,
+    });
+  } finally {
+    await stopSession("paused", tempDir);
+  }
+}, 10000);
+
+test("daemon round trips large multibyte requests and responses across socket chunks", async () => {
   const dir = mkdtempSync(join(tmpdir(), "obx-large-rpc-"));
   try {
     await callSession(
@@ -609,16 +681,18 @@ test("daemon Unix socket drains large (>512KB) RPC responses without timing out"
       { url: site.origin + "/app" },
       { allowPrivateNetwork: true, sessionDir: dir, idleTimeoutSec: 30 },
     );
+    const payload = "Selamat pagi, café 日本語🙂".repeat(30000);
     const t0 = performance.now();
     const res = (await callSession(
       "large-rpc",
       "eval",
-      { expression: "'A'.repeat(600000)" },
+      { expression: JSON.stringify(payload) },
       { sessionDir: dir, timeoutMs: 5000 },
     )) as { ok: boolean; value: string };
     expect(performance.now() - t0).toBeLessThan(5000);
     expect(res.ok).toBe(true);
-    expect(res.value.length).toBe(600000);
+    expect(res.value.includes("\uFFFD")).toBe(false);
+    expect(res.value === payload).toBe(true);
   } finally {
     await stopAllSessions(dir);
     rmSync(dir, { recursive: true, force: true });

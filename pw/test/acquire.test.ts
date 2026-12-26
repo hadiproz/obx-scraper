@@ -111,7 +111,7 @@ test("Markdown sibling then index discovery, negotiation and explicit opt-out", 
   });
   expect(await get("/docs/indexed")).toMatchObject({
     mode: "llms-txt",
-    title: "/en/docs/indexed.md",
+    title: "/docs/indexed.mdx",
   });
   expect(await get("/negotiate")).toMatchObject({
     mode: "http-markdown",
@@ -126,6 +126,16 @@ test("Markdown sibling then index discovery, negotiation and explicit opt-out", 
       probeMarkdownSiblings: false,
     }),
   ).toMatchObject({ title: "Negotiated" });
+});
+
+test("llms.txt cannot replace a current page with an archived suffix match", async () => {
+  expect(await get("/docs/guide")).toMatchObject({
+    mode: "http-html",
+    text: expect.stringContaining("Current guide"),
+  });
+  expect(site.hits.some((hit) => hit.path === "/archive/docs/guide.md")).toBe(
+    false,
+  );
 });
 
 test("one meta refresh and immediate Cloudflare escalation", async () => {

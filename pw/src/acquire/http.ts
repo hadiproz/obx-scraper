@@ -22,8 +22,68 @@ export const OPENCODE_USER_AGENT =
 const docs =
   /(?:^|\/)(?:docs?|guides?|guidebook|references?|apis?|changelog|blog|faq|manuals?|learn|tutorials?|sdks?|quickstart|getting-started|handbook|book|courses?|wiki)(?:\/|$)/i;
 const decoder = new TextDecoder();
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 const htmlStart =
   /^\s*(?:<!doctype html|<html\b|<head\b|<body\b|<main\b|<div\b)/i;
+
+function charset(value: string) {
+  return /(?:^|;)\s*charset\s*=\s*["']?([^\s;"']+)/i.exec(value)?.[1];
+}
+
+function encoding(bytes: Uint8Array, contentType: string) {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return "utf-8";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+  const header = charset(contentType);
+  if (header) return header;
+  if (
+    !/html/i.test(contentType) &&
+    !htmlStart.test(decoder.decode(bytes.subarray(0, 64)))
+  )
+    return;
+  const head = decoder
+    .decode(bytes.subarray(0, 4096))
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+  for (const [tag] of head.matchAll(/<meta\s[^>]*>/gi)) {
+    const attrs = new Map<string, string>();
+    for (const [, key, double, single, bare] of tag.matchAll(
+      /\s+([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g,
+    )) {
+      attrs.set(key.toLowerCase(), (double ?? single ?? bare).trim());
+    }
+    if (attrs.get("charset")) return attrs.get("charset");
+    if (attrs.get("http-equiv")?.toLowerCase() === "content-type") {
+      const label = charset(attrs.get("content") ?? "");
+      if (label) return label;
+    }
+  }
+}
+
+function decodeBody(bytes: Uint8Array, contentType: string) {
+  const label = encoding(bytes, contentType);
+  let strict = utf8;
+  let decodingWarnings: string[] | undefined;
+  if (label && !/^utf-?8$/i.test(label)) {
+    try {
+      strict = new TextDecoder(label, { fatal: true });
+    } catch {
+      decodingWarnings = [`Unsupported charset ${label}; using UTF-8`];
+    }
+  }
+  // Decode valid input once, including literal U+FFFD. Retry only malformed bytes.
+  try {
+    return { text: strict.decode(bytes), decodingWarnings };
+  } catch {
+    (decodingWarnings ??= []).push(
+      `Lossy decoding: invalid ${strict.encoding} byte sequence`,
+    );
+    return {
+      text: new TextDecoder(strict.encoding, { fatal: false }).decode(bytes),
+      decodingWarnings,
+    };
+  }
+}
 
 export async function collectBody(
   response: Response,
@@ -81,7 +141,6 @@ function markdown(text: string) {
 
 function indexEntry(body: string, url: URL) {
   const path = url.pathname.replace(/\/+$/, "");
-  let best: URL | undefined;
   for (const match of body.matchAll(
     /\]\(\s*<?([^\s)>]+)|^\s*(https?:\/\/\S+)\s*$/gm,
   )) {
@@ -96,12 +155,10 @@ function indexEntry(body: string, url: URL) {
     const normalized = entry.pathname
       .replace(/\/+$/, "")
       .replace(/\.mdx?$/i, "");
-    if (!normalized.endsWith(path)) continue;
+    if (normalized !== path) continue;
     if (!/\.mdx?$/i.test(entry.pathname)) entry.pathname = normalized + ".md";
-    if (normalized === path) return entry;
-    if (!best || best.pathname.length < entry.pathname.length) best = entry;
+    return entry;
   }
-  return best;
 }
 
 async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
@@ -147,7 +204,7 @@ async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
         response,
         Math.min(options.maxBytes ?? Infinity, 2 * 1024 * 1024),
       );
-      const text = decoder.decode(bytes);
+      const { text, decodingWarnings } = decodeBody(bytes, contentType);
       if (
         !text.trim() ||
         htmlStart.test(text) ||
@@ -157,6 +214,7 @@ async function probe(url: URL, options: HttpOptions, deadline: Deadline) {
         return;
       return {
         mode: "md-suffix",
+        decodingWarnings,
         finalUrl: final.href,
         status: 200,
         contentType,
@@ -286,11 +344,16 @@ export async function acquireHttp(
         title: "",
         text: "",
       };
-    const body = decoder.decode(bytes);
+    const { text: body, decodingWarnings } = decodeBody(bytes, contentType);
     if (!/html/i.test(contentType) && !htmlStart.test(body)) {
       if (!isTextual(contentType))
         throw new ObxError("UNSUPPORTED_MEDIA", "Unsupported binary response");
-      return { ...base, mode: "http-markdown", ...markdown(body) };
+      return {
+        ...base,
+        decodingWarnings,
+        mode: "http-markdown",
+        ...markdown(body),
+      };
     }
     if (canEscalate && isVercelCheckpointHtml(body))
       return { escalate: true, reason: "vercel-challenge" };
@@ -323,6 +386,13 @@ export async function acquireHttp(
         (quality.state !== "ok" && needsRendering))
     )
       return { escalate: true, reason: "thin-shell" };
-    return { ...base, mode: "http-html", title, text, rawHtml: body };
+    return {
+      ...base,
+      decodingWarnings,
+      mode: "http-html",
+      title,
+      text,
+      rawHtml: body,
+    };
   }
 }

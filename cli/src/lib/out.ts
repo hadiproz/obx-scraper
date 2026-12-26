@@ -1,3 +1,5 @@
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { version } from "../../package.json";
 import { invalid } from "./exit";
 
@@ -42,6 +44,28 @@ export function failure(error: unknown): Output {
       : "Unable to complete operation";
   return { exit: invalid(code) ? 2 : 1, data: null, error: { code, message } };
 }
+function stage(path: string) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  const temp = join(dir, `.obx-${crypto.randomUUID()}.tmp`);
+  writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
+  return temp;
+}
+
+export async function writeOutput(
+  path: string | undefined,
+  data: string | Uint8Array,
+) {
+  if (path === undefined) return Bun.write(Bun.stdout, data);
+  const temp = stage(path);
+  try {
+    await Bun.write(temp, data);
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
 export async function emit(
   command: string,
   json: boolean,
@@ -67,8 +91,8 @@ export async function emit(
       }) + "\n",
     );
   } else if (json) {
-    await Bun.write(
-      output.out ?? Bun.stdout,
+    await writeOutput(
+      output.out,
       JSON.stringify({
         ok: exit === 0,
         version,
@@ -79,7 +103,8 @@ export async function emit(
       }) + "\n",
     );
   } else {
-    if (output.out !== undefined) await Bun.write(output.out, text ?? "");
+    if (output.out !== undefined && text !== undefined)
+      await writeOutput(output.out, text);
     else if (text)
       await Bun.write(Bun.stdout, text.endsWith("\n") ? text : text + "\n");
     if (error)
@@ -91,19 +116,32 @@ export async function emit(
 }
 
 export async function eventSink(path?: string) {
-  // FileSink does not truncate existing files. Start each stream with an empty sink.
-  if (path) await Bun.write(path, "");
-  const writer = path ? Bun.file(path).writer() : undefined;
+  const temp = path ? stage(path) : undefined;
+  let writer: Bun.FileSink | undefined;
+  let failure: unknown;
   return {
     async write(event: unknown) {
       const line = JSON.stringify(event) + "\n";
-      if (writer) {
-        writer.write(line);
-        await writer.flush();
+      if (temp) {
+        if (failure) throw failure;
+        try {
+          writer ??= Bun.file(temp).writer();
+          writer.write(line);
+          await writer.flush();
+        } catch (error) {
+          failure = error;
+          throw error;
+        }
       } else await Bun.write(Bun.stdout, line);
     },
-    async close() {
-      await writer?.end();
+    async close(complete: boolean) {
+      if (!temp || !path) return;
+      try {
+        await writer?.end();
+        if (complete) renameSync(temp, path);
+      } finally {
+        rmSync(temp, { force: true });
+      }
     },
   };
 }
