@@ -94,7 +94,26 @@ function destination(url: string) {
   return url.replace(/\s+/g, "%20").replace(/[()\\]/g, "\\$&");
 }
 
-export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
+function isChrome(tag: string, attrs: Record<string, string>, parent?: string) {
+  if (tag === "header") return parent !== "article" && parent !== "main";
+  return (
+    tag === "nav" ||
+    tag === "footer" ||
+    tag === "aside" ||
+    /^(navigation|banner|contentinfo)$/i.test(attrs.role ?? "") ||
+    /(?:^|\s)(cookie|modal|sidebar|navbar|breadcrumb)(?:\s|$)/i.test(
+      attrs.class ?? "",
+    )
+  );
+}
+
+export function streamHtml(
+  html: string,
+  options: number | { maxBytes?: number; stripChrome?: boolean } = {},
+) {
+  const { maxBytes = MAX_MARKDOWN_BYTES, stripChrome = false } =
+    typeof options === "number" ? { maxBytes: options } : options;
+  const parents: string[] | undefined = stripChrome ? [] : undefined;
   let truncated = false;
   const markTruncated = () => (truncated = true);
   const output = new Writer(positive(maxBytes, "maxBytes"), markTruncated);
@@ -126,6 +145,7 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
     if (
       hidden ||
       omitted.has(tag) ||
+      (parents && isChrome(tag, attrs, parents.at(-1))) ||
       Object.hasOwn(attrs, "hidden") ||
       attrs["aria-hidden"]?.toLowerCase() === "true"
     ) {
@@ -293,8 +313,10 @@ export function streamHtml(html: string, maxBytes = MAX_MARKDOWN_BYTES) {
       if (exits.length >= 10_000)
         throw new ObxError("HTML_DEPTH", "HTML nesting exceeds 10000 levels");
       exits.push(enter(tag, attrs));
+      parents?.push(tag);
     },
     onclosetag() {
+      parents?.pop();
       exits.pop()?.();
     },
     ontext(value) {

@@ -128,11 +128,10 @@ export async function compileHtml(
 
   let parsed = parseMarkdown(markdown);
   const targetFormat = opts.format ?? "markdown";
-  if (
-    wantMain &&
-    (targetFormat === "markdown" || targetFormat === "text") &&
-    parsed.text.length < 1200
-  ) {
+  const mainProse =
+    wantMain && (targetFormat === "markdown" || targetFormat === "text");
+  let usedEmbedded = false;
+  if (mainProse && parsed.text.length < 1200) {
     const embedded = extractEmbeddedArticle(rawHtml);
     if (
       embedded &&
@@ -140,9 +139,37 @@ export async function compileHtml(
       embedded.text.length >= parsed.text.length * 1.5
     ) {
       markdown = embedded.markdown;
+      usedEmbedded = true;
       parsed = parseMarkdown(markdown);
       warnings.push(
         "Used embedded JSON article content (rendered DOM appeared truncated)",
+      );
+    }
+  }
+
+  if (
+    mainProse &&
+    gear === "defuddle" &&
+    opts.contentSelector === undefined &&
+    !usedEmbedded
+  ) {
+    const baseline = streamHtml(rawHtml, {
+      maxBytes: opts.maxMarkdownBytes,
+      stripChrome: true,
+    });
+    const pruned = parseMarkdown(baseline.markdown);
+    const before = pruned.text.length;
+    const after = parsed.text.length;
+    if (
+      (before >= 800 && after < 250) ||
+      (before >= 2_500 && after / before < 0.15)
+    ) {
+      gear = "html-stream";
+      markdown = baseline.markdown;
+      truncated = baseline.truncated;
+      parsed = pruned;
+      warnings.push(
+        "onlyMainContent misfire: fell back to pruned full-page extraction",
       );
     }
   }

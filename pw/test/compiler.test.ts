@@ -125,6 +125,78 @@ test("main extraction stays offline and retains multilingual article metadata", 
   }
 });
 
+const misfire =
+  "onlyMainContent misfire: fell back to pruned full-page extraction";
+
+test("a specification with less than 15% retained recovers all sections and Defuddle metadata", async () => {
+  const sections = Array.from(
+    { length: 80 },
+    (_, i) =>
+      `<section><h2>Chapter ${i}</h2><p>Servers must send the field in each response.</p></section>`,
+  ).join("");
+  const html = article.replace(
+    /<article>.*<\/article>/,
+    `<article><p>${"Clients must validate each response before forwarding it. ".repeat(10)}</p></article>${sections}`,
+  );
+  const url = "https://example.org/report";
+  const original = await compileHtml(html, { url, format: "html" });
+  const doc = await compileHtml(html, { url });
+  expect(original.text.length).toBeGreaterThanOrEqual(250);
+  expect(original.text.length / doc.text.length).toBeLessThan(0.15);
+  expect(doc.gear).toBe("html-stream");
+  expect(doc.warnings).toEqual([misfire]);
+  expect(doc.metadata).toEqual(original.metadata);
+  expect(doc.metadata.author).toBe("Ayu Putri");
+  expect(doc.blocks.filter((block) => block.type === "heading")).toHaveLength(
+    80,
+  );
+  expect(doc.html).toContain("Chapter 79");
+  expect(doc.markdown).toContain("## Chapter 0");
+  expect(
+    (await compileHtml(html, { contentSelector: "article" })).warnings,
+  ).toBeUndefined();
+});
+
+test("a collapsed portal recovers cards and tables without page chrome", async () => {
+  const cards = Array.from(
+    { length: 14 },
+    (_, i) =>
+      `<section><h2>Region ${i}</h2><p>Rain and strong winds are expected overnight.</p><table><tr><td>Station ${i}</td></tr></table></section>`,
+  ).join("");
+  const html = `<header>Noise</header><nav>Noise</nav><aside>Noise</aside>
+    <div role="navigation">Noise</div><div role="banner">Noise</div><div role="contentinfo">Noise</div>
+    <div class="panel modal active">Noise</div><div class="breadcrumb">Noise</div>
+    <div class="cookie">Noise</div><div class="navbar">Noise</div><div class="sidebar">Noise</div>
+    <article><header>Weather alerts</header><p>Check the latest forecast before travelling.</p></article>
+    ${cards}<main><header>Resources</header><ul><li><a href="/map">Map</a></li></ul></main><footer>Noise</footer>`;
+  expect(
+    (await compileHtml(html, { format: "html" })).text.length,
+  ).toBeLessThan(250);
+  const doc = await compileHtml(html, { format: "text" });
+  expect(doc.text.length).toBeLessThan(2500);
+  expect(doc.warnings).toEqual([misfire]);
+  expect(doc.text).not.toContain("Noise");
+  expect(doc.text).toContain("Weather alerts");
+  expect(doc.text).toContain("Resources");
+  expect(doc.markdown).toContain("- [Map](/map)");
+  expect(doc.text).toContain("Station 13");
+  expect(doc.blocks.some((block) => block.type === "table")).toBe(true);
+  expect((await compileHtml(html, { mode: "full" })).text).toContain("Noise");
+});
+
+test("heavy navigation and sidebars do not trigger recovery on a short article", async () => {
+  const noise = "Unrelated links and announcements. ".repeat(100);
+  const html = article
+    .replace("Menu links", noise)
+    .replace("Extra notes", noise)
+    .replace("</body>", `<footer>${noise}</footer></body>`);
+  const doc = await compileHtml(html);
+  expect(doc.gear).toBe("defuddle");
+  expect(doc.warnings).toBeUndefined();
+  expect(doc.text).toContain("terumbu karang");
+  expect(doc.text).not.toContain("Unrelated");
+});
+
 test("an explicit selector is honored and a selector miss never falls back", async () => {
   for (const onlyMainContent of [true, false]) {
     const doc = await compileHtml(article, {
