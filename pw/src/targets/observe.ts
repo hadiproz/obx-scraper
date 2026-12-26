@@ -13,11 +13,15 @@ export interface TargetRecipe {
   url?: string;
   scope?: string;
   frameSelector?: string;
+  frameUrl?: string;
+  frameIndex?: number;
+  readOnly?: boolean;
 }
 export interface Observation {
   epoch: string;
   snapshot: string;
   recipes: TargetRecipe[];
+  positions: { line: number; offset: number }[];
 }
 
 const epochs = new WeakMap<Frame, number>();
@@ -46,8 +50,15 @@ export function checkEpoch(page: Page, expected: string) {
 }
 
 const ENTRY_LINE_RE =
-  /^(\s*)- (button|link|checkbox|combobox|radio|textbox|searchbox|option|switch|menuitem|tab|slider|spinbutton)(?: ("(?:[^"\\\n]|\\.)*"))?(?=[: \n]|$)/;
+  /^(\s*)- (button|link|checkbox|combobox|radio|textbox|searchbox|option|switch|menuitem|tab|slider|spinbutton|listbox)(?: ("(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*'))?(?=[: \n]|$)/;
 const URL_LINE_RE = /^(\s*)- \/url:\s*(.+)$/;
+
+function normalizeAriaKey(line: string) {
+  return line.replace(
+    /^(\s*- )'((?:[^'\n]|'')*)'(?=[: \n]|$)/,
+    (_, prefix: string, key: string) => `${prefix}${key.replace(/''/g, "'")}`,
+  );
+}
 
 export async function observePage(
   page: Page,
@@ -55,6 +66,7 @@ export async function observePage(
 ): Promise<Observation> {
   const deadline = new Deadline(options.timeout);
   async function currentEpoch() {
+    if (options.frame) return epoch(page, options.frame);
     if (!options.frameSelector) return epoch(page);
     const handle = await page
       .locator(options.frameSelector)
@@ -80,7 +92,8 @@ export async function observePage(
   let pendingLink: TargetRecipe | undefined;
   let pendingLinkIndent = -1;
 
-  for (const line of snapshot.split("\n")) {
+  const positions: Observation["positions"] = [];
+  for (const [index, line] of snapshot.split("\n").entries()) {
     if (!line.trim()) continue;
     if (pendingLink) {
       const urlMatch = URL_LINE_RE.exec(line);
@@ -105,11 +118,13 @@ export async function observePage(
         pendingLinkIndent = -1;
       }
     }
-    const match = ENTRY_LINE_RE.exec(line);
+    const match = ENTRY_LINE_RE.exec(normalizeAriaKey(line));
     if (!match) continue;
     const [, indent, role, quoted] = match;
     let name = "";
-    if (quoted) {
+    if (quoted?.startsWith("'")) {
+      name = quoted.slice(1, -1).replace(/''/g, "'");
+    } else if (quoted) {
       try {
         name = JSON.parse(quoted);
       } catch {
@@ -122,12 +137,21 @@ export async function observePage(
       name,
       scope: options.scope,
       frameSelector: options.frameSelector,
+      ...(options.frame
+        ? { frameUrl: options.frame.url(), readOnly: true }
+        : {}),
     };
     recipes.push(recipe);
+    positions.push({
+      line: index,
+      offset: line.trimStart().startsWith("- '")
+        ? line.replace(/:$/, "").length
+        : match[0].length,
+    });
     if (role === "link") {
       pendingLink = recipe;
       pendingLinkIndent = indent.length;
     }
   }
-  return { epoch: current, snapshot, recipes };
+  return { epoch: current, snapshot, recipes, positions };
 }

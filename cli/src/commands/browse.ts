@@ -36,6 +36,7 @@ const browseFlags = {
   "idle-timeout": str,
   "read-only": bool,
   "dry-run": bool,
+  "no-warmup": bool,
   all: bool,
   scope: str,
   interactive: bool,
@@ -62,6 +63,7 @@ const browseFlags = {
 
 const commandFlags: Record<string, string[]> = {
   act: ["dry-run"],
+  open: ["no-warmup"],
   close: ["all"],
   snapshot: ["scope", "interactive"],
   read: ["query", "full", "redact-pii", "format", "tables", "microdata"],
@@ -76,13 +78,14 @@ const commandFlags: Record<string, string[]> = {
 export const help = `obx browse <subcommand> [args] [options]
 
 Subcommands:
-  open <url> [--state PATH]           Open URL in warm Obscura session
+  open <url> [--state PATH] [--no-warmup]
+                                       Open URL in warm Obscura session
   close [--all]                       Close active session (or all sessions)
   sessions                            List live browse sessions
   tabs [list|new [url]|switch <idx>|close [idx]]
                                       Manage tabs in the active session
   snapshot [--scope CSS] [--interactive] [--timeout ms]
-                                      Zero-DOM-mutation ARIA snapshot with @eN refs
+                                      ARIA snapshot with @eN refs; child frames are read-only
   read [--query Q] [--full] [--redact-pii] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
                                       Compile page via Two-Gear Compiler
   recon [--limit N]                   Inspect live network requests, API endpoints, console logs, and errors
@@ -101,6 +104,7 @@ Subcommands:
   act <JSON|@recipe.json|-> [--read-only] [--dry-run]
                                       Execute compound batch of steps in one round-trip
   --dry-run                           Validate act offline and print step kinds only
+  --no-warmup                         Disable bounded origin warm-up on open
 
 Common options:
   --session <name>                    Session name (default: "default")
@@ -265,7 +269,11 @@ export async function run(args: string[]) {
       const data = (await callSession(
         session,
         "open",
-        { url: rest[0], timeoutMs },
+        {
+          url: rest[0],
+          timeoutMs,
+          warmup: f["no-warmup"] ? false : undefined,
+        },
         launch,
       )) as { url: string; title: string; status: number | null };
       return {

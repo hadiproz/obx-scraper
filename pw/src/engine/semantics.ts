@@ -1,15 +1,18 @@
-import type { Page } from "playwright-core";
+import type { Frame, Page } from "playwright-core";
 import { Deadline, ObxError } from "../runtime/deadline";
 
 export interface SemanticOptions {
   scope?: string;
   frameSelector?: string;
+  frame?: Frame;
   timeout?: number;
 }
 export type Role = Parameters<Page["getByRole"]>[0];
 
 export function assertMainFrame(options: SemanticOptions) {
   if (
+    options.frame ||
+    ("readOnly" in options && options.readOnly) ||
     options.frameSelector ||
     options.scope?.includes("internal:control=enter-frame")
   )
@@ -20,9 +23,11 @@ export function assertMainFrame(options: SemanticOptions) {
 }
 
 export function ariaSnapshot(page: Page, options: SemanticOptions = {}) {
-  const root = options.frameSelector
-    ? page.frameLocator(options.frameSelector)
-    : page;
+  const root = options.frame
+    ? options.frame
+    : options.frameSelector
+      ? page.frameLocator(options.frameSelector)
+      : page;
   const deadline = new Deadline(options.timeout);
   return deadline.run(() =>
     root

@@ -25,6 +25,27 @@ export interface ActionReceipt {
   ticketId?: string;
 }
 
+export function clickBlocked(error: unknown, forced = false) {
+  if (!(error instanceof Error)) return false;
+  const message = error.message;
+  // Earlier retries can leave actionability diagnostics in a post-input log.
+  if (
+    /performing click action|click action done|waiting for .*navigation|after dispatch|lost response|protocol error|element is visible, enabled and stable(?![\s\S]*(?:intercepts pointer events|outside of the viewport))/i.test(
+      message,
+    )
+  )
+    return false;
+  return (
+    /outside of the viewport|not visible|could not be scrolled/i.test(
+      message,
+    ) ||
+    (!forced &&
+      /intercepts pointer events|waiting for element to be visible, enabled and stable|not stable/i.test(
+        message,
+      ))
+  );
+}
+
 export async function executeAction(
   page: Page,
   action: Action,
@@ -35,6 +56,7 @@ export async function executeAction(
   const { kind } = action;
   const elapsed = () => Math.round(performance.now() - start);
   let dispatched = false;
+  let blocked = false;
   let ticketId: string | undefined;
   let confirmed: (() => void) | undefined;
   function dispatch() {
@@ -93,7 +115,15 @@ export async function executeAction(
             dispatch();
             switch (action.kind) {
               case "click":
-                return await target.click(opts);
+                try {
+                  return await target.click({
+                    ...opts,
+                    timeout: Math.max(1, opts.timeout - 100),
+                  });
+                } catch (error) {
+                  blocked = clickBlocked(error);
+                  throw error;
+                }
               case "fill":
                 return await target.fill(action.value, opts);
               case "selectOption":
@@ -120,7 +150,7 @@ export async function executeAction(
       }
     }
     const uncertain =
-      dispatched ||
+      (dispatched && !blocked) ||
       (error instanceof ObxError && error.code === "ACTION_UNCERTAIN");
     // Playwright messages may include selectors, code, keys, or filled values.
     return {
@@ -128,11 +158,13 @@ export async function executeAction(
       status: uncertain ? "uncertain" : "failed",
       ticketId,
       durationMs: elapsed(),
-      error: uncertain
-        ? "ACTION_UNCERTAIN"
-        : error instanceof ObxError
-          ? error.code
-          : "ACTION_FAILED",
+      error: blocked
+        ? "CLICK_BLOCKED"
+        : uncertain
+          ? "ACTION_UNCERTAIN"
+          : error instanceof ObxError
+            ? error.code
+            : "ACTION_FAILED",
     };
   }
 }

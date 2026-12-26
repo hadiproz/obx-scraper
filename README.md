@@ -63,6 +63,8 @@ Cancelled crawls and crawls with pending work are exempt from the 20-run history
 
 `obx browse` runs a persistent, warm Obscura session over a local Unix socket (`/tmp/obx/sessions/`, `0700`/`0600`, 300s default auto-idle shutdown). `snapshot` produces zero-DOM-mutation ARIA trees with deterministic `@eN` refs and link `/url:` targets, `click` auto-recovers from sticky/overlay interception (or pass `--force`), `click`/`fill` self-heal drifted selectors via SQLite fingerprints (`--no-heal` disables), `read` compiles through the Two-Gear Compiler with automatic embedded JSON (`ld+json` / `__NEXT_DATA__`) fallback when rendered DOM is truncated, and `act` replays compound JSON/`@recipe.json`/stdin batches (with `--read-only` rejecting mutating steps up front with exit `2`).
 
+`browse act --dry-run` validates the entire recipe offline and prints step kinds only. `browse open --no-warmup` skips the single origin visit and retry for blocked non-root paths. Unscoped snapshots include up to six accessible child frames, two levels deep. Child refs are read-only: input and `shot --ref` return `CHILD_FRAME_ACTION_UNSUPPORTED`. Refresh the snapshot after changes; retired IDs are never reassigned within a session. An `ACTION_UNCERTAIN` click is never automatically repeated.
+
 ```sh
 bin/obx browse open https://example.org --state auth.json
 bin/obx browse snapshot --interactive

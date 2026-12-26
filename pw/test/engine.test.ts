@@ -265,3 +265,23 @@ test("ambiguous mutation reports uncertainty once and redacts driver details", a
   });
   expect(JSON.stringify(receipt)).not.toContain("sensitive-text");
 });
+
+test("ambiguous click receipt records one dispatch", async () => {
+  let calls = 0;
+  const page = {
+    locator: () => ({
+      waitFor: async () => {},
+      click: async () => {
+        calls++;
+        throw new Error("driver lost response after dispatch");
+      },
+    }),
+  } as unknown as Page;
+  const receipt = await executeAction(page, {
+    kind: "click",
+    selector: "#button",
+  });
+  expect(calls).toBe(1);
+  expect(receipt.status).toBe("uncertain");
+  expect(receipt.error).toBe("ACTION_UNCERTAIN");
+});

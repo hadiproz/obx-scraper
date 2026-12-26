@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BrowseSession,
+  observePage,
   type BrowseStep,
   callSession,
   listSessions,
@@ -237,6 +238,45 @@ function browseFixture() {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (pathname === "/status-link") {
+        return new Response(
+          '<!doctype html><html><head><title>Status Link</title></head><body><a href="/missing-page">Missing page</a></body></html>',
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      if (pathname === "/aria-keys") {
+        return new Response(
+          '<!doctype html><html><body><button>Save: Draft</button><div role="listbox" aria-label="Region"><div role="option">West</div></div></body></html>',
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      if (pathname === "/form") {
+        return new Response(
+          '<!doctype html><html><body><button>Main action</button><iframe id="child-frame" src="/child"></iframe></body></html>',
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      if (pathname === "/child") {
+        return new Response(
+          "<!doctype html><html><body><button>Child action</button></body></html>",
+          {
+            headers: { "content-type": "text/html" },
+          },
+        );
+      }
+      if (pathname === "/warmup/deep") {
+        if (!req.headers.get("cookie")?.includes("warmed=yes"))
+          return new Response("blocked", { status: 403 });
+        return new Response(
+          "<!doctype html><html><head><title>Warm</title></head><body><main>Warm retry succeeded with enough content to read.</main></body></html>",
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      if (pathname === "/") {
+        return new Response("warm", {
+          headers: { "set-cookie": "warmed=yes; Path=/" },
+        });
+      }
       return new Response("Not found", { status: 404 });
     },
   });
@@ -247,6 +287,29 @@ function browseFixture() {
 }
 
 const site = browseFixture();
+
+test("observePage parses quoted YAML ARIA keys and listbox roles", async () => {
+  const frame = {
+    url: () => "http://fixture.test/",
+    parentFrame: () => null,
+  };
+  const page = {
+    mainFrame: () => frame,
+    on() {},
+    locator: () => ({
+      ariaSnapshot: async () =>
+        `- 'button "Save: Draft"'\n- 'link "Foo: Bar"':\n  - /url: "/foo"\n- listbox "Region"`,
+    }),
+  } as unknown as import("playwright-core").Page;
+  const observation = await observePage(page);
+  expect(
+    observation.recipes.map(({ role, name, url }) => ({ role, name, url })),
+  ).toEqual([
+    { role: "button", name: "Save: Draft", url: undefined },
+    { role: "link", name: "Foo: Bar", url: "/foo" },
+    { role: "listbox", name: "Region", url: undefined },
+  ]);
+});
 
 afterAll(async () => {
   await stopAllSessions(tempDir);
@@ -680,6 +743,152 @@ test("fast capture skips SVG/script bloat while preserving __NEXT_DATA__/ld+json
     await session.close();
   }
 }, 20000);
+
+test("browse never forces a second click after an ambiguous ref or CSS dispatch", async () => {
+  const session = new BrowseSession({ statePath: ":memory:" });
+  let calls = 0;
+  const frame = {
+    url: () => "https://fixture.test/",
+    parentFrame: () => null,
+    childFrames: () => [],
+  };
+  const locator = {
+    ariaSnapshot: async () => '- button "Save"',
+    nth: () => locator,
+    first: () => locator,
+    count: async () => 1,
+    waitFor: async () => {},
+    elementHandle: async () => locator,
+    dispose: async () => {},
+    evaluate: async () => true,
+    click: async () => {
+      calls++;
+      throw Error(
+        "waiting for element to be visible, enabled and stable\nperforming click action\nlost response",
+      );
+    },
+  };
+  const page = {
+    url: frame.url,
+    mainFrame: () => frame,
+    on() {},
+    isClosed: () => false,
+    title: async () => "",
+    locator: () => locator,
+    getByRole: () => locator,
+  };
+  session["pages"].push(page as unknown as import("playwright-core").Page);
+  try {
+    await session.snapshot();
+    for (const target of ["@e1", "#save"])
+      await expect(
+        session.click(target, { heal: false }),
+      ).rejects.toMatchObject({ code: "ACTION_UNCERTAIN" });
+    expect(calls).toBe(2);
+  } finally {
+    await session.close();
+  }
+});
+
+test("browse keeps durable refs and parses quoted keys and listboxes", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/page");
+    const first = await session.snapshot({ interactiveOnly: true });
+    const save = first.refs.find((ref) => ref.name === "Add")!;
+    await session.eval(
+      `document.querySelector('button').textContent = 'Renamed'`,
+    );
+    const second = await session.snapshot({ interactiveOnly: true });
+    const renamed = second.refs.find((ref) => ref.name === "Renamed")!;
+    expect(renamed.ref).not.toBe(save.ref);
+    await expect(session.click(save.ref)).rejects.toMatchObject({
+      code: "STALE_TARGET",
+    });
+
+    await session.open(site.origin + "/aria-keys");
+    const aria = await session.snapshot({ interactiveOnly: true });
+    expect(aria.refs[0].name).toBe("Save: Draft");
+    expect(aria.refs.some((ref) => ref.role === "listbox")).toBe(true);
+    const stable = await session.snapshot();
+    expect(stable.refs).toEqual(aria.refs);
+    expect(stable.tree).toContain("[ref=" + aria.refs[0].ref + "]");
+    expect(
+      (
+        await session.eval(
+          `(()=>{const old=document.querySelector('button');old.parentNode.replaceChild(old.cloneNode(true),old);return old!==document.querySelector('button')})()`,
+        )
+      ).value,
+    ).toBe(true);
+    expect((await session.snapshot()).refs[0].ref).not.toBe(aria.refs[0].ref);
+  } finally {
+    await session.close();
+  }
+});
+
+test("browse tracks navigation status and warms deep 403s", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/status-link");
+    await session.click('a[href="/missing-page"]');
+    expect((await session.read({ full: true })).status).toBe(404);
+
+    await session.open(site.origin + "/warmup/deep", {
+      timeoutMs: 10_000,
+      warmup: false,
+    });
+    expect((await session.read({ full: true })).status).toBe(403);
+    expect((await session.open(site.origin + "/warmup/deep")).status).toBe(200);
+    expect((await session.read({ full: true })).status).toBe(200);
+  } finally {
+    await session.close();
+  }
+});
+
+test("child refs are read-only for all actions and element screenshots", async () => {
+  const frameSession = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await frameSession.open(site.origin + "/form");
+    const frameSnapshot = await frameSession.snapshot({
+      interactiveOnly: true,
+    });
+    expect(frameSnapshot.url).toBe(site.origin + "/form");
+    expect(frameSnapshot.refs.length).toBeGreaterThan(0);
+    const child = frameSnapshot.refs.find(
+      (ref) => ref.name === "Child action",
+    )!;
+    expect(child.frameIndex).toBeDefined();
+    expect(child.readOnly).toBe(true);
+    expect(frameSnapshot.tree).toContain("Child action");
+    await expect(frameSession.click(child.ref)).rejects.toMatchObject({
+      code: "CHILD_FRAME_ACTION_UNSUPPORTED",
+    });
+    await expect(frameSession.shot({ ref: child.ref })).rejects.toMatchObject({
+      code: "CHILD_FRAME_ACTION_UNSUPPORTED",
+    });
+    for (const action of [
+      () => frameSession.click(child.ref, { force: true }),
+      () => frameSession.fill(child.ref, "x"),
+      () => frameSession.press(child.ref, "Enter"),
+      () => frameSession.hover(child.ref),
+      () => frameSession.select(child.ref, "x"),
+    ])
+      await expect(action()).rejects.toMatchObject({
+        code: "CHILD_FRAME_ACTION_UNSUPPORTED",
+      });
+  } finally {
+    await frameSession.close();
+  }
+}, 30000);
 
 test("daemon answers ping and lists sessions during a slow open while snapshot waits", async () => {
   const started = Promise.withResolvers<void>();

@@ -7,12 +7,17 @@ import { stopAllSessions } from "@obx/core";
 const root = mkdtempSync(join(tmpdir(), "obx-cli-browse-"));
 const sessionDir = join(root, "sessions");
 const obxBin = resolve(import.meta.dir, "../../bin/obx");
+const visits: string[] = [];
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   fetch(req) {
     const { pathname } = new URL(req.url);
+    if (pathname === "/" || pathname === "/blocked") {
+      visits.push(pathname);
+      return new Response("fixture", { status: pathname === "/" ? 200 : 403 });
+    }
     if (pathname === "/app") {
       return new Response(
         `<!doctype html>
@@ -77,6 +82,20 @@ afterAll(async () => {
   server.stop(true);
   rmSync(root, { recursive: true, force: true });
 });
+
+test("browse open retries once unless --no-warmup is set", async () => {
+  const run = (...args: string[]) =>
+    runCmd(obxBin, ["browse", ...args, "--session", "warmup", "--json"]);
+  try {
+    const args = ["open", base + "/blocked", "--allow-private-network"];
+    expect((await run(...args, "--no-warmup")).exit).toBe(0);
+    expect(visits).toEqual(["/blocked"]);
+    expect((await run(...args)).exit).toBe(0);
+    expect(visits).toEqual(["/blocked", "/blocked", "/", "/blocked"]);
+  } finally {
+    await run("close");
+  }
+}, 15000);
 
 test("obx browse full daemon lifecycle: open -> snapshot -> click -> fill -> read -> eval -> sessions -> close", async () => {
   const s = "cli-lifecycle";

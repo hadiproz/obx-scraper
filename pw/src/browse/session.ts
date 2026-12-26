@@ -3,15 +3,18 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   ConsoleMessage,
+  ElementHandle,
+  Frame,
   Page,
   Request,
   Response,
   Route,
 } from "playwright-core";
 import { resolveTarget, validateUrl } from "../acquire/network-policy";
+import { isBotBlock } from "../acquire/bot-block";
 import { capture } from "../engine/capture";
 import { createConnection, type Connection } from "../engine/connection";
-import { executeAction } from "../engine/actions";
+import { clickBlocked, executeAction } from "../engine/actions";
 import type { EngineOptions } from "../engine/process";
 import { assertMainFrame, byRole, type Role } from "../engine/semantics";
 import { Deadline, ObxError } from "../runtime/deadline";
@@ -20,7 +23,12 @@ import type { ScrapeRequest } from "../runtime/request";
 import { StateDatabase } from "../state/database";
 import { lookupHint, saveHint } from "../state/hints";
 import { attributes, fingerprint, matches } from "../targets/fingerprint";
-import { checkEpoch, epoch, observePage } from "../targets/observe";
+import {
+  checkEpoch,
+  epoch,
+  observePage,
+  type Observation,
+} from "../targets/observe";
 import { MAX_TELEMETRY, validateSteps } from "./contract";
 
 export interface BrowseSessionOptions extends EngineOptions {
@@ -39,6 +47,9 @@ export interface BrowseRef {
   nth: number;
   scope?: string;
   frameSelector?: string;
+  frameUrl?: string;
+  frameIndex?: number;
+  readOnly?: boolean;
 }
 
 export interface BrowseSnapshotOptions {
@@ -159,7 +170,7 @@ interface PageTelemetry {
 }
 
 export type BrowseStep =
-  | { kind: "open"; url: string; timeoutMs?: number }
+  | { kind: "open"; url: string; timeoutMs?: number; warmup?: boolean }
   | ({ kind: "snapshot" } & BrowseSnapshotOptions)
   | ({ kind: "read" } & BrowseReadOptions)
   | ({ kind: "click"; target: string } & BrowseActionOptions)
@@ -183,9 +194,6 @@ export type BrowseStep =
 const STATIC_ASSET_RE =
   /\.(?:js|mjs|cjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|map)(?:$|\?)/i;
 const API_PATH_RE = /\/(?:api|graphql|v\d+)\//i;
-
-const INTERACTIVE_LINE_RE =
-  /^(\s*- (button|link|checkbox|combobox|radio|textbox|searchbox|option|switch|menuitem|tab|slider|spinbutton)(?: ("(?:[^"\\\n]|\\.)*"))?)(?=[: \n]|$)/;
 
 type JsonValue =
   null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -250,9 +258,6 @@ function isApiEndpoint(req: ReconRequest) {
   return API_PATH_RE.test(req.url);
 }
 
-const OFFSCREEN_CLICK_RE =
-  /outside of the viewport|not visible|could not be scrolled/i;
-
 async function forceClickWithOffscreenFallback(
   page: Page,
   target: {
@@ -284,8 +289,7 @@ async function forceClickWithOffscreenFallback(
     await target.click({ force: true, timeout: deadline.timeout() });
   } catch (forceErr) {
     if (navigated()) return;
-    const msg = forceErr instanceof Error ? forceErr.message : String(forceErr);
-    if (!OFFSCREEN_CLICK_RE.test(msg)) throw forceErr;
+    if (!clickBlocked(forceErr, true)) throw forceErr;
     try {
       await target.evaluate((el) => (el as HTMLElement).click());
       await page
@@ -318,6 +322,8 @@ export class BrowseSession {
   private readonly releases = new Map<Page, () => Promise<void>>();
   private readonly guards = new Map<Page, (route: Route) => Promise<void>>();
   private readonly refsByPage = new WeakMap<Page, Map<string, BrowseRef>>();
+  private refSequence = 0;
+  private readonly nodes = new WeakMap<BrowseRef, ElementHandle>();
   private readonly statusByPage = new WeakMap<Page, number | null>();
   private readonly telemetryByPage = new WeakMap<Page, PageTelemetry>();
   private stateApplied = false;
@@ -366,8 +372,17 @@ export class BrowseSession {
     const consoleLogs: ReconConsole[] = [];
     const errors: ReconError[] = [];
     const byRequest = new WeakMap<Request, ReconRequest>();
+    let navigation: Request | undefined;
+    function mainNavigation(req: Request) {
+      try {
+        return req.isNavigationRequest() && req.frame() === page.mainFrame();
+      } catch {
+        return false;
+      } // Some requests precede frame creation.
+    }
 
     const onRequest = (req: Request) => {
+      if (mainNavigation(req)) navigation = req;
       const entry: ReconRequest = {
         url: req.url(),
         method: req.method(),
@@ -385,6 +400,9 @@ export class BrowseSession {
         entry.status = res.status();
         entry.contentType = res.headers()["content-type"] ?? null;
       }
+      const request = res.request();
+      if (mainNavigation(request) && (!navigation || navigation === request))
+        this.statusByPage.set(page, res.status());
     };
     const onConsole = (msg: ConsoleMessage) => {
       pushBounded(consoleLogs, {
@@ -483,6 +501,7 @@ export class BrowseSession {
   private async releaseManagedPage(page: Page) {
     this.telemetryByPage.get(page)?.detach();
     this.telemetryByPage.delete(page);
+    this.disposeRefs(this.pageRefs(page));
     this.refsByPage.delete(page);
     this.statusByPage.delete(page);
     const guard = this.guards.get(page);
@@ -542,6 +561,7 @@ export class BrowseSession {
     page: Page,
     input: string,
     deadline: Deadline,
+    warmup: boolean,
   ): Promise<BrowseOpenResult> {
     const url = validateUrl(input, this.allowPrivate);
     await resolveTarget(url, this.allowPrivate, deadline);
@@ -553,19 +573,48 @@ export class BrowseSession {
     );
     const status = response?.status() ?? null;
     this.statusByPage.set(page, status);
+    if (
+      warmup &&
+      deadline.remainingMs() > 5_000 &&
+      url.pathname !== "/" &&
+      (status === 403 ||
+        isBotBlock(await deadline.run(() => page.content()))) &&
+      deadline.remainingMs() > 5000
+    ) {
+      const origin = url.origin;
+      await deadline.run(() =>
+        page.goto(`${origin}/`, {
+          timeout: Math.min(3000, deadline.timeout()),
+          waitUntil: "domcontentloaded",
+        }),
+      );
+      await deadline.run(() => Bun.sleep(250));
+      const retry = await deadline.run(() =>
+        page.goto(url.href, {
+          timeout: deadline.timeout(),
+          waitUntil: "load",
+          referer: `${origin}/`,
+        }),
+      );
+      this.statusByPage.set(page, retry?.status() ?? null);
+    }
     validateUrl(page.url(), this.allowPrivate);
-    this.pageRefs(page).clear();
+    this.disposeRefs(this.pageRefs(page));
     const title = await deadline.run(() => page.title());
-    return { url: page.url(), title, status };
+    return {
+      url: page.url(),
+      title,
+      status: this.statusByPage.get(page) ?? null,
+    };
   }
 
   async open(
     input: string,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; warmup?: boolean } = {},
   ): Promise<BrowseOpenResult> {
     const deadline = this.budget(options.timeoutMs);
     const page = await this.ensurePage(deadline);
-    return this.navigatePage(page, input, deadline);
+    return this.navigatePage(page, input, deadline, options.warmup !== false);
   }
 
   async tabsList(): Promise<{ activeIndex: number; tabs: BrowseTabInfo[] }> {
@@ -597,7 +646,7 @@ export class BrowseSession {
     const deadline = this.budget(options.timeoutMs);
     const page = await this.createManagedPage(deadline);
     if (url) {
-      const nav = await this.navigatePage(page, url, deadline);
+      const nav = await this.navigatePage(page, url, deadline, false);
       return { index: this.activeIndex, ...nav };
     }
     return {
@@ -664,77 +713,123 @@ export class BrowseSession {
       scope: options.scope,
       timeout: deadline.timeout(),
     });
-    const nextRefs = new Map<string, BrowseRef>();
-    const counts = new Map<string, number>();
-    const publicRefs: Omit<BrowseRef, "epoch" | "frameSelector">[] = [];
-    const compactLines: string[] = [];
-
-    for (let i = 0; i < observation.recipes.length; i++) {
-      const recipe = observation.recipes[i];
-      const ref = `@e${i + 1}`;
-      const key = `${recipe.role}\0${recipe.name}`;
-      const nth = counts.get(key) ?? 0;
-      counts.set(key, nth + 1);
-      const entry: BrowseRef = {
-        ref,
-        epoch: recipe.epoch,
-        role: recipe.role,
-        name: recipe.name,
-        ...(recipe.url ? { url: recipe.url } : {}),
-        nth,
-        scope: recipe.scope,
-        frameSelector: recipe.frameSelector,
-      };
-      nextRefs.set(ref, entry);
-      publicRefs.push({
-        ref,
-        role: recipe.role,
-        name: recipe.name,
-        ...(recipe.url ? { url: recipe.url } : {}),
-        nth,
-        ...(recipe.scope ? { scope: recipe.scope } : {}),
-      });
-      const baseLine = recipe.name
-        ? `${ref} [${recipe.role}] ${JSON.stringify(recipe.name)}`
-        : `${ref} [${recipe.role}]`;
-      compactLines.push(recipe.url ? `${baseLine} -> ${recipe.url}` : baseLine);
-    }
-
-    this.refsByPage.set(page, nextRefs);
-
-    let tree: string;
-    if (options.interactiveOnly) {
-      tree = compactLines.join("\n");
-    } else {
-      let refIdx = 0;
-      tree = observation.snapshot
-        .split("\n")
-        .map((line) => {
-          const match = INTERACTIVE_LINE_RE.exec(line);
-          if (!match) return line;
-          const quoted = match[3];
-          if (quoted) {
-            try {
-              JSON.parse(quoted);
-            } catch {
-              return line;
-            }
-          }
-          const ref = `@e${++refIdx}`;
-          const prefix = match[1];
-          return `${prefix} [ref=${ref}]${line.slice(prefix.length)}`;
-        })
-        .join("\n");
-    }
-
     const title = await deadline.run(() => page.title());
-    return {
-      url: page.url(),
-      title,
-      epoch: observation.epoch,
-      tree,
-      refs: publicRefs,
+    const previous = this.pageRefs(page);
+    const next = new Map<string, BrowseRef>();
+    const refs: BrowseSnapshotResult["refs"] = [];
+    const sections: string[] = [];
+    const key = (r: BrowseRef) =>
+      JSON.stringify([r.epoch, r.scope, r.role, r.name, r.nth, r.url]);
+    const old = new Map([...previous.values()].map((r) => [key(r), r]));
+    const append = async (obs: Observation, frameIndex?: number) => {
+      const counts = new Map<string, number>();
+      const lines = obs.snapshot.split("\n");
+      const compact: string[] = [];
+      for (const [i, recipe] of obs.recipes.entries()) {
+        const group = JSON.stringify([recipe.role, recipe.name]);
+        const nth = counts.get(group) ?? 0;
+        counts.set(group, nth + 1);
+        const entry: BrowseRef = { ...recipe, ref: "", nth, frameIndex };
+        let prior = old.get(key(entry));
+        if (!entry.readOnly) {
+          const locator = byRole(page, entry.role, entry.name, {
+            scope: entry.scope,
+          }).nth(nth);
+          const node =
+            i < 256 && (await deadline.run(() => locator.count()))
+              ? await deadline
+                  .run(() =>
+                    locator.elementHandle({
+                      timeout: Math.min(500, deadline.timeout()),
+                    }),
+                  )
+                  .catch(() => null)
+              : null;
+          const last = prior && this.nodes.get(prior);
+          if (
+            !node ||
+            !last ||
+            !(await deadline
+              .run(() => node.evaluate((el, old) => el === old, last))
+              .catch(() => false))
+          )
+            prior = undefined;
+          if (node) this.nodes.set(entry, node);
+        }
+        const ref = (entry.ref = prior?.ref ?? "@e" + ++this.refSequence);
+        next.set(ref, entry);
+        const { epoch: _, frameSelector: __, ...visible } = entry;
+        refs.push(visible);
+        const { line, offset } = obs.positions[i];
+        lines[line] =
+          lines[line].slice(0, offset) +
+          " [ref=" +
+          ref +
+          "]" +
+          lines[line].slice(offset);
+        compact.push(
+          ref +
+            " [" +
+            entry.role +
+            "]" +
+            (entry.name ? " " + JSON.stringify(entry.name) : "") +
+            (entry.url ? " -> " + entry.url : ""),
+        );
+      }
+      sections.push((options.interactiveOnly ? compact : lines).join("\n"));
     };
+    try {
+      await append(observation);
+      const frames: Frame[] = [];
+      function visit(parent: Frame, depth: number) {
+        if (depth > 2 || frames.length >= 6) return;
+        for (const child of parent.childFrames()) {
+          if (frames.length >= 6) break;
+          frames.push(child);
+          visit(child, depth + 1);
+        }
+      }
+      if (!options.scope) visit(page.mainFrame(), 1);
+      for (const [index, frame] of frames.entries()) {
+        if (deadline.remainingMs() < 100) break;
+        const timeout = Math.min(
+          1500,
+          Math.floor(deadline.timeout() / (frames.length - index + 1)),
+        );
+        const child = await observePage(page, { frame, timeout }).catch(
+          () => null,
+        );
+        if (!child || frame.isDetached() || child.epoch !== epoch(page, frame))
+          continue;
+        sections.push(
+          "[frame " + (index + 1) + " read-only: " + frame.url() + "]",
+        );
+        await append(child, index + 1);
+      }
+      checkEpoch(page, observation.epoch);
+      deadline.assertNotExpired();
+      this.refsByPage.set(page, next);
+      this.disposeRefs(previous);
+      return {
+        url: page.url(),
+        title,
+        epoch: observation.epoch,
+        tree: sections.join("\n"),
+        refs,
+      };
+    } catch (error) {
+      this.disposeRefs(next);
+      throw error;
+    }
+  }
+
+  private disposeRefs(refs: Map<string, BrowseRef>) {
+    for (const entry of refs.values())
+      void this.nodes
+        .get(entry)
+        ?.dispose()
+        .catch(() => {});
+    refs.clear();
   }
 
   private resolveRef(page: Page, target: string) {
@@ -744,11 +839,22 @@ export class BrowseSession {
         "STALE_TARGET",
         `Unknown or stale ref ${target}; run snapshot first`,
       );
+    if (entry.readOnly) {
+      throw new ObxError(
+        "CHILD_FRAME_ACTION_UNSUPPORTED",
+        "Child-frame refs are read-only; use a main-frame target",
+      );
+    }
     assertMainFrame({
       scope: entry.scope,
       frameSelector: entry.frameSelector,
     });
     checkEpoch(page, entry.epoch);
+    if (!this.nodes.has(entry))
+      throw new ObxError(
+        "STALE_TARGET",
+        "Unable to verify this control; narrow the snapshot scope",
+      );
     const locator = byRole(page, entry.role, entry.name, {
       scope: entry.scope,
     }).nth(entry.nth);
@@ -805,6 +911,12 @@ export class BrowseSession {
         const handle = await activeLocator.elementHandle(opts);
         let fp: ReturnType<typeof fingerprint> | undefined;
         try {
+          const original = this.nodes.get(entry);
+          if (
+            original &&
+            !(await handle.evaluate((el, old) => el === old, original))
+          )
+            throw new ObxError("STALE_TARGET", "The control has changed");
           if (hintKey) {
             const [row] = await handle.evaluate(attributes);
             fp = fingerprint(row);
@@ -839,6 +951,12 @@ export class BrowseSession {
                     deadline.remainingMs() <= 200
                   )
                     throw err;
+                  if (!clickBlocked(err)) {
+                    throw new ObxError(
+                      "ACTION_UNCERTAIN",
+                      "Click outcome is uncertain; no retry was dispatched",
+                    );
+                  }
                   await forceClickWithOffscreenFallback(
                     page,
                     handle,
@@ -932,7 +1050,9 @@ export class BrowseSession {
             kind === "click" &&
             !deadline.signal().aborted &&
             deadline.remainingMs() > 200 &&
-            (await page.locator(target).count()) > 0
+            receipt.status === "failed" &&
+            receipt.error === "CLICK_BLOCKED" &&
+            (await page.locator(target).count()) === 1
           ) {
             const locator = page.locator(target).first();
             await deadline.run(() =>
@@ -946,7 +1066,9 @@ export class BrowseSession {
             );
           } else {
             throw new ObxError(
-              receipt.error ?? "ACTION_FAILED",
+              receipt.status === "uncertain"
+                ? "ACTION_UNCERTAIN"
+                : (receipt.error ?? "ACTION_FAILED"),
               `${kind} failed on ${target}`,
             );
           }
@@ -1181,11 +1303,11 @@ export class BrowseSession {
         await deadline.run(() => page.pdf({ printBackground: true })),
       );
     } else if (options.ref) {
-      const { entry, locator } = this.resolveRef(page, options.ref);
+      const { entry } = this.resolveRef(page, options.ref);
       bytes = new Uint8Array(
         await deadline.run(async () => {
           checkEpoch(page, entry.epoch);
-          return locator.screenshot({
+          return this.nodes.get(entry)!.screenshot({
             type: "png",
             timeout: deadline.timeout(),
           });
@@ -1309,7 +1431,7 @@ export class BrowseSession {
         let result: unknown;
         switch (step.kind) {
           case "open":
-            result = await this.open(step.url, { timeoutMs: step.timeoutMs });
+            result = await this.open(step.url, step);
             break;
           case "snapshot":
             result = await this.snapshot(step);

@@ -33,7 +33,7 @@ const target = (v: unknown) =>
   typeof v === "string" && !!v.trim() && (!v.startsWith("@") || ref(v));
 const waitKeys = ["ms", "selector", "text", "textGone", "url"];
 const steps = {
-  open: { url, timeoutMs: timeout },
+  open: { url, timeoutMs: timeout, warmup: bool },
   snapshot: { scope: optional(text), interactiveOnly: bool, timeout },
   read: {
     query: optional(text),

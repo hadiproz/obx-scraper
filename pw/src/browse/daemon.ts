@@ -411,6 +411,7 @@ export async function runBrowseDaemon(config: DaemonConfig) {
       case "open": {
         const res = await session.open(String(params.url ?? ""), {
           timeoutMs: params.timeoutMs as number | undefined,
+          warmup: params.warmup as boolean | undefined,
         });
         writeMeta();
         return res;
