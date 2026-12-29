@@ -74,6 +74,8 @@ bin/obx browse close --session phone
 
 Omit both dimensions to keep the native viewport, including for saved phone identities. `shot` no longer forces 1280×720. With `width=device-width`, Android uses 412×839 CSS pixels at device pixel ratio (DPR) 2.625. A custom Android viewport requires both `--width` and `--height` and resets DPR to 1.
 
+In a touch-capable session (e.g. `--platform android`), use `obx browse tap <target> [--timeout ms]` for one native touch on a visible, enabled main-frame control. Supply a snapshot ref or CSS selector, for example `obx browse tap '#save' --session phone --json` or `obx browse act '[{"kind":"tap","target":"@e1"}]' --session phone`. Non-touch desktop profiles return `TOUCH_UNSUPPORTED`. `tap` rejects covered targets, child frames and shadow refs, and has no force, healing or mouse fallback. `click` still uses the mouse and `scroll` uses the wheel. After `ACTION_UNCERTAIN`, inspect the page before issuing another action.
+
 In the SDK, set `platform: "android"` on `createRuntime` and `js: true` on the scrape request. The `maxAgeMs` cache separates results by platform, effective stealth setting and explicit fingerprint seed. Use separate batch run IDs for different profiles.
 
 ### Interactive browser (`obx browse`)

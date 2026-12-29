@@ -1,4 +1,4 @@
-import type { Browser, Page } from "playwright-core";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 import { Deadline, ObxError } from "../runtime/deadline";
 import { startObscura, type EngineOptions } from "./process";
 
@@ -6,6 +6,25 @@ export interface ConnectionOptions extends EngineOptions {
   browser?: Browser;
   page?: Page;
   idleTimeoutMs?: number;
+}
+
+// connectOverCDP has no hasTouch option for the persistent default context.
+// A new context would silently discard the profile's cookies and storage. On
+// pinned playwright-core 1.66, set the in-process context's touch option;
+// Obscura already supplies the device metrics and native touch capability.
+function enablePersistentTouch(context: BrowserContext) {
+  const local = context as BrowserContext & {
+    _connection?: {
+      toImpl?(context: BrowserContext): { _options?: { hasTouch?: boolean } };
+    };
+  };
+  const options = local._connection?.toImpl?.(context)?._options;
+  if (!options)
+    throw new ObxError(
+      "TOUCH_UNSUPPORTED",
+      "Cannot enable persistent touch input",
+    );
+  options.hasTouch = true;
 }
 
 export function createConnection(options: ConnectionOptions = {}) {
@@ -20,6 +39,7 @@ export function createConnection(options: ConnectionOptions = {}) {
   let closing: Promise<void> | undefined;
   let stopping = Promise.resolve();
   const ownedPages = new Set<Page>();
+  const touchContexts = new WeakMap<Browser, BrowserContext>();
   const borrowedPages = new Set<Page>();
   const closed = new AbortController();
 
@@ -55,6 +75,18 @@ export function createConnection(options: ConnectionOptions = {}) {
       cdpConnections++;
       browser.on("disconnected", () => void invalidate(currentGeneration));
       void ownedServer.exited.then(() => invalidate(currentGeneration));
+      // Create once inside the shared connection promise, before any tab leases.
+      // Obscura owns the device metrics; Playwright only needs touch enabled.
+      if (
+        options.platform === "android" &&
+        !options.storageDir &&
+        !options.identity
+      ) {
+        const context = await startup.run(() =>
+          browser.newContext({ hasTouch: true, viewport: null }),
+        );
+        touchContexts.set(browser, context);
+      }
       if (
         currentGeneration !== sharedGeneration ||
         !browser.isConnected() ||
@@ -170,7 +202,7 @@ export function createConnection(options: ConnectionOptions = {}) {
           } else throw error;
         }
         assertOpen();
-        const context = browser.contexts()[0];
+        const context = touchContexts.get(browser) ?? browser.contexts()[0];
         page = await deadline.run(async () => {
           const created = await (context
             ? context.newPage()
@@ -180,6 +212,24 @@ export function createConnection(options: ConnectionOptions = {}) {
             await closePage(created);
           return created;
         });
+        // An identity can supply the platform implicitly. Check the native
+        // profile before enabling touch on the persistent default context.
+        if (
+          !options.browser &&
+          (options.identity || options.storageDir) &&
+          (options.platform === "android" || !options.platform) &&
+          !touchContexts.has(browser)
+        ) {
+          const created = page;
+          if (
+            await deadline.run(() =>
+              created.evaluate(() => navigator.maxTouchPoints >= 1),
+            )
+          ) {
+            enablePersistentTouch(created.context());
+            touchContexts.set(browser, created.context());
+          }
+        }
       }
       assertOpen();
       return { page, release };

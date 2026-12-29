@@ -11,8 +11,13 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { Deadline, ObxError } from "../runtime/deadline";
-import { validateCommand, validateLaunch } from "./contract";
-import { BrowseSession, type BrowseSessionOptions } from "./session";
+import { readOnlyKinds, validateCommand, validateLaunch } from "./contract";
+import {
+  BrowseSession,
+  inspectStateFile,
+  type BrowseSessionOptions,
+  type BrowseStep,
+} from "./session";
 
 export interface SessionMeta {
   name: string;
@@ -193,6 +198,17 @@ function writeSocket(socket: WritableSocket, text: string) {
   if (queue.length === 1) flushSocket(socket);
 }
 
+const inputMethods = new Set([
+  "click",
+  "tap",
+  "fill",
+  "type",
+  "press",
+  "select",
+  "check",
+  "uncheck",
+]);
+
 function sendRpc(
   socketPath: string,
   method: string,
@@ -211,18 +227,28 @@ function sendRpc(
         launch,
       } satisfies RpcRequest) + "\n";
     let settled = false;
+    let mutationSent = false;
     let buffer = "";
     const decoder = new TextDecoder();
     let socketRef: { end(): void } | undefined;
 
     const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      socketRef?.end();
-      rejectPromise(
+      transportFailure(
         new ObxError("DEADLINE_EXCEEDED", `Session RPC "${method}" timed out`),
       );
     }, timeoutMs);
+
+    // Only a valid daemon response can tell us whether dispatch occurred.
+    function transportFailure(error: unknown) {
+      finish(
+        mutationSent
+          ? new ObxError(
+              "ACTION_UNCERTAIN",
+              `Session RPC "${method}" may have fired; inspect the page before acting again`,
+            )
+          : error,
+      );
+    }
 
     function finish(err: unknown, value?: unknown) {
       if (settled) return;
@@ -243,6 +269,12 @@ function sendRpc(
           }
           socketRef = socket;
           writeSocket(socket, payload);
+          mutationSent =
+            inputMethods.has(method) ||
+            (method === "act" &&
+              (params.steps as BrowseStep[]).some(
+                ({ kind }) => !readOnlyKinds.has(kind),
+              ));
         },
         drain(socket) {
           flushSocket(socket);
@@ -266,7 +298,7 @@ function sendRpc(
               finish(null, response.result);
             }
           } catch (error) {
-            finish(
+            transportFailure(
               new ObxError(
                 "PROTOCOL_ERROR",
                 `Malformed daemon response: ${String(error)}`,
@@ -275,12 +307,12 @@ function sendRpc(
           }
         },
         error(_socket, error) {
-          finish(error);
+          transportFailure(error);
         },
         close(socket) {
           pendingWrites.delete(socket);
           if (!settled) {
-            finish(
+            transportFailure(
               new ObxError(
                 "CONNECTION_LOST",
                 "Session daemon closed connection unexpectedly",
@@ -289,10 +321,10 @@ function sendRpc(
           }
         },
         connectError(_socket, error) {
-          finish(error);
+          transportFailure(error);
         },
       },
-    }).catch((error) => finish(error));
+    }).catch(transportFailure);
   });
 }
 
@@ -447,6 +479,13 @@ export async function runBrowseDaemon(config: DaemonConfig) {
         const res = await session.click(String(params.target ?? ""), {
           heal: params.heal as boolean | undefined,
           force: params.force as boolean | undefined,
+          timeoutMs: params.timeoutMs as number | undefined,
+        });
+        writeMeta();
+        return res;
+      }
+      case "tap": {
+        const res = await session.tap(String(params.target ?? ""), {
           timeoutMs: params.timeoutMs as number | undefined,
         });
         writeMeta();
@@ -769,6 +808,8 @@ export async function callSession(
 ) {
   validateCommand(method, params);
   if (startOptions) validateLaunch(startOptions);
+  if (startOptions?.storageStatePath)
+    inspectStateFile(startOptions.storageStatePath);
   const dir = sessionDir(startOptions?.sessionDir);
   const { socketPath, metaPath, lockPath } = sessionPaths(name, dir);
   const deadline = new Deadline(

@@ -62,8 +62,14 @@ const server = Bun.serve({
 });
 const base = `http://127.0.0.1:${server.port}`;
 
-async function runCmd(bin: string, args: string[], stdin?: string) {
+async function runCmd(
+  bin: string,
+  args: string[],
+  stdin?: string,
+  cwd?: string,
+) {
   const proc = Bun.spawn([bin, ...args], {
+    cwd,
     env: { ...Bun.env, OBX_SESSION_DIR: sessionDir },
     stdin: stdin !== undefined ? new TextEncoder().encode(stdin) : "ignore",
     stdout: "pipe",
@@ -104,6 +110,196 @@ test("act accepts launch flags only for opening recipes, including offline valid
     expect(JSON.parse(result.out).error.code).toBe("INVALID_OPTION");
   }
 }, 10000);
+
+test("tap help, offline recipe validation and read-only guards agree", async () => {
+  const run = (...args: string[]) => runCmd(obxBin, ["browse", ...args]);
+  for (const args of [["--help"], ["tap", "--help"]]) {
+    const help = await run(...args);
+    expect(help.exit).toBe(0);
+    expect(help.out).toContain("tap <target> [--timeout ms]");
+    for (const label of [
+      "back",
+      "forward",
+      "reload",
+      "state info <path>",
+      "t1",
+      "left|right",
+    ])
+      expect(help.out).toContain(label);
+  }
+  const recipe = '[{"kind":"tap","target":"@e1"}]';
+  const dry = await run("act", recipe, "--dry-run", "--json");
+  expect(dry.exit).toBe(0);
+  expect(JSON.parse(dry.out).data).toMatchObject({
+    dryRun: true,
+    steps: [{ kind: "tap" }],
+  });
+  for (const args of [
+    ["act", recipe, "--dry-run"],
+    ["tap", "#save"],
+  ]) {
+    const blocked = await run(...args, "--read-only", "--json");
+    expect(blocked.exit).toBe(2);
+    expect(JSON.parse(blocked.out).error.code).toBe("READ_ONLY");
+  }
+  for (const flag of ["--force", "--no-heal"]) {
+    expect((await run("tap", "@e1", flag)).exit).toBe(2);
+  }
+}, 10000);
+
+test("tap and act send one touch each through an Android daemon", async () => {
+  const run = (...args: string[]) =>
+    runCmd(obxBin, ["browse", ...args, "--session", "phone", "--json"]);
+  try {
+    expect(
+      (
+        await run(
+          "open",
+          base + "/app",
+          "--platform",
+          "android",
+          "--allow-private-network",
+        )
+      ).exit,
+    ).toBe(0);
+    expect((await run("snapshot")).exit).toBe(0);
+    const conflict =
+      '[{"kind":"tap","target":"#inc"},{"kind":"snapshot","interactive":true,"interactiveOnly":false}]';
+    for (const flags of [["--dry-run"], []]) {
+      const invalid = await run("act", conflict, ...flags);
+      expect(invalid.exit).toBe(2);
+      expect(JSON.parse(invalid.out).error.code).toBe("INVALID_OPTION");
+    }
+    await run(
+      "eval",
+      "window.touches = 0; document.addEventListener('touchstart', () => touches++)",
+    );
+    const missing = await run("tap", "#does-not-exist", "--timeout", "500");
+    expect(JSON.parse(missing.out).error.code).toBe("TARGET_NOT_FOUND");
+    const ambiguous = await run("tap", "button, input");
+    expect(JSON.parse(ambiguous.out).error).toEqual({
+      code: "AMBIGUOUS_TARGET",
+      message: "Tap selector matched multiple elements",
+    });
+    const wait = await run(
+      "act",
+      '[{"kind":"wait","text":"absent"}]',
+      "--timeout",
+      "500",
+    );
+    expect(JSON.parse(wait.out).error.code).toBe("DEADLINE_EXCEEDED");
+    expect(
+      JSON.parse(
+        (
+          await run(
+            "eval",
+            "[touches,document.querySelector('#count').textContent]",
+          )
+        ).out,
+      ).data.value,
+    ).toEqual([0, "0"]);
+    const tapped = await run("tap", "@e1", "--timeout", "5000");
+    expect(tapped.exit).toBe(0);
+    expect(JSON.parse(tapped.out).data).toEqual({
+      ok: true,
+      target: "@e1",
+      title: "CLI Browse App",
+      url: base + "/app",
+    });
+    expect((await run("act", '[{"kind":"tap","target":"#inc"}]')).exit).toBe(0);
+    expect(
+      JSON.parse(
+        (await run("eval", "document.querySelector('#count').textContent")).out,
+      ).data.value,
+    ).toBe("2");
+  } finally {
+    await run("close");
+  }
+}, 15000);
+
+test("invalid storage state is rejected offline by both info and open", async () => {
+  const state = join(root, "bad-state.json");
+  for (const raw of [
+    "null",
+    "{",
+    "42",
+    "[]",
+    '{"cookies":{},"origins":42}',
+    '{"origins":false}',
+    '{"cookies":null}',
+  ]) {
+    writeFileSync(state, raw);
+    for (const args of [
+      ["state", "info", state],
+      ["open", base + "/app", "--state", state, "--allow-private-network"],
+    ]) {
+      const result = await runCmd(obxBin, [
+        "browse",
+        ...args,
+        "--session",
+        "bad-state",
+        "--json",
+      ]);
+      expect(result.exit).toBe(2);
+      expect(JSON.parse(result.out).error.code).toBe("INVALID_OPTION");
+      expect(existsSync(join(sessionDir, "bad-state.sock"))).toBe(false);
+    }
+  }
+}, 15000);
+
+test("shot, state save and open resolve paths in the caller's directory", async () => {
+  const launch = mkdtempSync(join(root, "launch-"));
+  const caller = mkdtempSync(join(root, "caller-"));
+  const run = (cwd: string, ...args: string[]) =>
+    runCmd(
+      obxBin,
+      ["browse", ...args, "--session", "paths", "--json"],
+      undefined,
+      cwd,
+    );
+  try {
+    expect(
+      (await run(launch, "open", base + "/app", "--allow-private-network"))
+        .exit,
+    ).toBe(0);
+    expect((await run(caller, "shot", "-o", "capture.png")).exit).toBe(0);
+    expect((await run(caller, "state", "save", "saved.json")).exit).toBe(0);
+    for (const file of ["capture.png", "saved.json"]) {
+      expect(existsSync(join(caller, file))).toBe(true);
+      expect(existsSync(join(launch, file))).toBe(false);
+    }
+    await run(launch, "close");
+    expect(
+      (
+        await run(
+          caller,
+          "open",
+          base + "/check-state",
+          "--state",
+          "saved.json",
+          "--allow-private-network",
+        )
+      ).exit,
+    ).toBe(0);
+    expect(
+      (
+        await run(
+          launch,
+          "open",
+          base + "/check-state",
+          "--state",
+          join(caller, "saved.json"),
+          "--allow-private-network",
+        )
+      ).exit,
+    ).toBe(0);
+    expect(
+      JSON.parse((await run(caller, "eval", "window.__cliKey")).out).data.value,
+    ).toBe("persisted");
+  } finally {
+    await run(caller, "close");
+  }
+}, 15000);
 
 test("browse open retries once unless --no-warmup is set", async () => {
   const run = (...args: string[]) =>

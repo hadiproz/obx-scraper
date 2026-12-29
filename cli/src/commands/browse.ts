@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import {
   callSession as rpc,
   inspectStateFile,
@@ -131,9 +132,10 @@ Subcommands:
   open <url> [--state PATH] [--no-warmup]
                                        Open URL in warm Obscura session
   close [--all]                       Close active session (or all sessions)
+  back | forward | reload             Navigate history or reload the active page
   sessions                            List live browse sessions
-  tabs [list|new [url]|switch <idx>|close [idx]]
-                                      Manage tabs in the active session
+  tabs [list|new [url]|switch <index|id>|close [index|id]]
+                                      Manage tabs by index or stable ID (e.g. t1)
   snapshot [--scope CSS] [--interactive] [--delta] [--since REV] [--find Q] [--depth N] [--max-refs N] [--shadow open|none] [--timeout ms]
                                       Revisioned ARIA snapshot with @eN refs; child frames & open shadow roots are read-only
   read [--query Q] [--full] [--redact-pii] [--strip-data-uri] [--sanitize off|mark|strip] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
@@ -142,12 +144,14 @@ Subcommands:
   shot [-o PATH] [--full-page] [--annotate | --ref @eN | --selector CSS | --pdf]
                                       Capture viewport, full-page, element, or PDF screenshot
   state save <path>                   Export session cookies and localStorage to JSON (0600)
+  state info <path>                   Inspect saved storage counts offline
   click <target> [--no-heal] [--force] Click @eN ref or CSS selector (overlay-resilient; self-healing on by default)
+  tap <target> [--timeout ms]          Tap @eN ref or CSS selector on a touch-capable profile (e.g. Android)
   fill <target> <text> [--no-heal]    Fill @eN ref or CSS selector (self-healing enabled by default)
   press <target> <key>                Press key on @eN ref or CSS selector
   select <target> <value>             Select option on @eN ref or CSS selector
   hover <target>                      Hover @eN ref or CSS selector
-  scroll [down|up] [--amount N]       Scroll active page (default down 600)
+  scroll [down|up|left|right] [--amount N]  Scroll active page (default down 600)
   wait [--ms N | --selector CSS | --text S | --text-gone S | --url S] [--timeout ms]
                                       Wait for condition
   eval <js>                           Evaluate JS and return JSON-safe value
@@ -186,7 +190,8 @@ function daemonOptions(
     ),
     allowPrivateNetwork: f["allow-private-network"] as boolean | undefined,
     statePath: f["state-path"] as string | undefined,
-    storageStatePath: f.state as string | undefined,
+    storageStatePath:
+      typeof f.state === "string" ? resolve(f.state) : undefined,
     platform: choice(f.platform as string | undefined, STEALTH_PLATFORMS),
     identity: f.identity as string | undefined,
     storageDir: f["storage-dir"] as string | undefined,
@@ -484,7 +489,7 @@ export async function run(args: string[]) {
       if (f.annotate && (f.pdf || f.ref || f.selector))
         usage("Cannot combine --annotate with --pdf, --ref, or --selector");
       const data = (await callSession(session, "shot", {
-        path: f.out,
+        path: f.out ? resolve(f.out) : undefined,
         fullPage: Boolean(f["full-page"]),
         annotate: f.annotate ? true : undefined,
         ref: f.ref,
@@ -513,7 +518,7 @@ export async function run(args: string[]) {
       if (action !== "save" || rest.length !== 2 || !targetPath.trim())
         usage("Expected: obx browse state save <path> | state info <path>");
       const data = (await callSession(session, "stateSave", {
-        path: targetPath,
+        path: resolve(targetPath),
         timeoutMs,
       })) as BrowseStateSaveResult;
       return {
@@ -629,6 +634,16 @@ export async function run(args: string[]) {
         timeoutMs,
       });
       return { data, text: `Clicked ${rest[0]}` };
+    }
+
+    case "tap": {
+      if (rest.length !== 1 || !rest[0].trim())
+        usage("Expected target: obx browse tap <target> [--timeout ms]");
+      const data = await callSession(session, "tap", {
+        target: rest[0],
+        timeoutMs,
+      });
+      return { data, text: `Tapped ${rest[0]}` };
     }
 
     case "fill": {

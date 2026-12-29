@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
+  BrowserContext,
   ConsoleMessage,
   ElementHandle,
   Frame,
@@ -23,6 +24,7 @@ import { capture } from "../engine/capture";
 import { capturePng } from "../engine/screenshot";
 import { createConnection, type Connection } from "../engine/connection";
 import { clickBlocked, executeAction } from "../engine/actions";
+import { requireTouch, tapElement } from "../engine/touch";
 import type { EngineOptions } from "../engine/process";
 import { assertMainFrame, byRole, type Role } from "../engine/semantics";
 import { Deadline, ObxError } from "../runtime/deadline";
@@ -43,7 +45,7 @@ import { observeOpenShadow, type ShadowCoverage } from "../targets/shadow";
 import type { SanitizeMode } from "../content/sanitize";
 import { redactUrlPII } from "../content/projections";
 import { annotatePng, type AnnotationBox } from "./annotate";
-import { MAX_TELEMETRY, validateSteps } from "./contract";
+import { MAX_TELEMETRY, validateCommand, validateSteps } from "./contract";
 import {
   capSnapshotRefs,
   clipTreeDepth,
@@ -250,6 +252,7 @@ export type BrowseStep =
   | ({ kind: "snapshot" } & BrowseSnapshotOptions)
   | ({ kind: "read" } & BrowseReadOptions)
   | ({ kind: "click"; target: string } & BrowseActionOptions)
+  | { kind: "tap"; target: string; timeoutMs?: number }
   | ({ kind: "fill"; target: string; value: string } & Omit<
       BrowseActionOptions,
       "force"
@@ -355,7 +358,7 @@ function matchesStatusFilter(status: number | null, filter?: string): boolean {
   return Number.isInteger(exact) && status === exact;
 }
 
-export function inspectStateFile(path: string): BrowseStateInfoResult {
+function readStateFile(path: string): StoredStorageState {
   if (!path.trim())
     throw new ObxError("INVALID_OPTION", "Expected storage state file path");
   let raw: string;
@@ -367,25 +370,45 @@ export function inspectStateFile(path: string): BrowseStateInfoResult {
       `Cannot read storage state file: ${path}`,
     );
   }
-  let parsed: StoredStorageState;
   try {
-    parsed = JSON.parse(raw) as StoredStorageState;
+    const parsed = JSON.parse(raw) as StoredStorageState;
+    const validPair = (item: { name: string; value: string }) =>
+      typeof item?.name === "string" && typeof item.value === "string";
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      (parsed.cookies === undefined ||
+        (Array.isArray(parsed.cookies) && parsed.cookies.every(validPair))) &&
+      (parsed.origins === undefined ||
+        (Array.isArray(parsed.origins) &&
+          parsed.origins.every(
+            (entry) =>
+              typeof entry?.origin === "string" &&
+              URL.parse(entry.origin)?.origin === entry.origin &&
+              /^https?:\/\//.test(entry.origin) &&
+              (entry.localStorage === undefined ||
+                (Array.isArray(entry.localStorage) &&
+                  entry.localStorage.every(validPair))),
+          )))
+    )
+      return parsed;
   } catch {
-    throw new ObxError("INVALID_OPTION", `Invalid storage state JSON: ${path}`);
+    // Avoid exposing state values in parser messages.
   }
-  const cookies = Array.isArray(parsed.cookies) ? parsed.cookies.length : 0;
-  const origins = Array.isArray(parsed.origins) ? parsed.origins : [];
-  let totalLocalStorageKeys = 0;
-  for (const origin of origins) {
-    if (Array.isArray(origin?.localStorage)) {
-      totalLocalStorageKeys += origin.localStorage.length;
-    }
-  }
+  throw new ObxError("INVALID_OPTION", `Invalid storage state JSON: ${path}`);
+}
+
+export function inspectStateFile(path: string): BrowseStateInfoResult {
+  const { cookies = [], origins = [] } = readStateFile(path);
   return {
     path,
-    cookies,
+    cookies: cookies.length,
     origins: origins.length,
-    totalLocalStorageKeys,
+    totalLocalStorageKeys: origins.reduce(
+      (sum, entry) => sum + (entry.localStorage?.length ?? 0),
+      0,
+    ),
   };
 }
 
@@ -480,30 +503,13 @@ export class BrowseSession {
   private readonly nodes = new WeakMap<BrowseRef, ElementHandle>();
   private readonly statusByPage = new WeakMap<Page, number | null>();
   private readonly telemetryByPage = new WeakMap<Page, PageTelemetry>();
-  private stateApplied = false;
+  private readonly stateApplied = new WeakMap<BrowserContext, Promise<void>>();
   private activeIndex = 0;
   private closed = false;
 
   constructor(options: BrowseSessionOptions = {}) {
-    if (options.storageStatePath) {
-      let raw: string;
-      try {
-        raw = readFileSync(options.storageStatePath, "utf8");
-      } catch {
-        throw new ObxError(
-          "INVALID_OPTION",
-          `Cannot read storage state file: ${options.storageStatePath}`,
-        );
-      }
-      try {
-        this.initialStorageState = JSON.parse(raw) as StoredStorageState;
-      } catch {
-        throw new ObxError(
-          "INVALID_OPTION",
-          `Invalid storage state JSON: ${options.storageStatePath}`,
-        );
-      }
-    }
+    if (options.storageStatePath !== undefined)
+      this.initialStorageState = readStateFile(options.storageStatePath);
     this.connection = createConnection({ ...options, idleTimeoutMs: 0 });
     this.state = new StateDatabase(options.statePath);
     this.allowPrivate = options.allowPrivateNetwork ?? false;
@@ -601,38 +607,58 @@ export class BrowseSession {
   }
 
   private async applyInitialStorageState(page: Page, deadline: Deadline) {
-    if (this.stateApplied || !this.initialStorageState) return;
+    if (!this.initialStorageState) return;
     const context = page.context();
-    const { cookies, origins } = this.initialStorageState;
-    if (cookies?.length) {
-      await deadline.run(() => context.addCookies(cookies));
+    let applied = this.stateApplied.get(context);
+    if (!applied) {
+      applied = this.seedStorage(context, this.initialStorageState, deadline);
+      this.stateApplied.set(context, applied);
+      void applied.catch(() => this.stateApplied.delete(context));
     }
-    if (origins?.length) {
-      const map: Record<string, { name: string; value: string }[]> = {};
-      for (const entry of origins) {
-        if (entry?.origin && entry.localStorage?.length) {
-          map[entry.origin] = entry.localStorage;
-        }
-      }
-      if (Object.keys(map).length) {
+    await deadline.run(() => applied);
+  }
+
+  private async seedStorage(
+    context: BrowserContext,
+    state: StoredStorageState,
+    deadline: Deadline,
+  ) {
+    const { cookies, origins } = state;
+    if (cookies?.length) await deadline.run(() => context.addCookies(cookies));
+    const entries = new Map(
+      origins
+        ?.filter((o) => o.localStorage?.length)
+        .map((o) => [o.origin, o.localStorage!]),
+    );
+    if (!entries.size) return;
+    // Use a disposable, fully intercepted document per origin. No network,
+    // persistent marker, or init script that can resurrect deleted keys.
+    const seed = await context.newPage();
+    try {
+      await deadline.run(() =>
+        seed.route("**/*", (route) =>
+          route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+        ),
+      );
+      for (const [origin, items] of entries) {
+        await seed.goto(origin, { timeout: deadline.timeout() });
         await deadline.run(() =>
-          context.addInitScript((originMap) => {
-            const entries = originMap[window.location.origin];
-            if (!entries) return;
-            for (const item of entries) {
-              try {
-                if (window.localStorage.getItem(item.name) === null) {
-                  window.localStorage.setItem(item.name, item.value);
-                }
-              } catch {
-                // Ignore storage errors on opaque origins.
+          seed.evaluate(
+            ({ origin, items }) => {
+              if (location.origin !== origin)
+                throw new Error("Storage origin mismatch");
+              for (const { name, value } of items) {
+                if (localStorage.getItem(name) === null)
+                  localStorage.setItem(name, value);
               }
-            }
-          }, map),
+            },
+            { origin, items },
+          ),
         );
       }
+    } finally {
+      await seed.close().catch(() => {});
     }
-    this.stateApplied = true;
   }
 
   private async createManagedPage(deadline: Deadline): Promise<Page> {
@@ -682,6 +708,14 @@ export class BrowseSession {
       }
       const hist = this.historyByPage.get(page);
       if (!hist || hist.entries[hist.index] === nextUrl) return;
+      if (hist.entries[hist.index - 1] === nextUrl) {
+        hist.index--;
+        return;
+      }
+      if (hist.entries[hist.index + 1] === nextUrl) {
+        hist.index++;
+        return;
+      }
       hist.entries.splice(hist.index + 1);
       hist.entries.push(nextUrl);
       if (hist.entries.length > 200) hist.entries.shift();
@@ -996,11 +1030,20 @@ export class BrowseSession {
     status: number | null;
   }> {
     const deadline = this.budget(options.timeoutMs);
+    const previous = this.pages[this.activeIndex];
     const page = await this.createManagedPage(deadline);
     const id = this.tabIdByPage.get(page) ?? `t${this.tabSequence}`;
     if (url) {
-      const nav = await this.navigatePage(page, url, deadline, false);
-      return { id, index: this.activeIndex, ...nav };
+      try {
+        const nav = await this.navigatePage(page, url, deadline, false);
+        return { id, index: this.activeIndex, ...nav };
+      } catch (error) {
+        const index = this.pages.indexOf(page);
+        if (index !== -1) this.pages.splice(index, 1);
+        this.activeIndex = Math.max(0, this.pages.indexOf(previous));
+        await this.releaseManagedPage(page);
+        throw error;
+      }
     }
     return {
       id,
@@ -1251,7 +1294,7 @@ export class BrowseSession {
       const fullRefs = refs;
       const optionsKey = JSON.stringify({
         scope: options.scope ?? null,
-        interactiveOnly: Boolean(options.interactiveOnly),
+        interactiveOnly,
         shadow: options.shadow ?? "none",
       });
       const isPreview =
@@ -1654,6 +1697,71 @@ export class BrowseSession {
     return this.runLocatorAction(target, "click", {}, options);
   }
 
+  async tap(target: string, options: { timeoutMs?: number } = {}) {
+    validateCommand("tap", { ...options, target });
+    const deadline = this.budget(options.timeoutMs);
+    const page = this.activePage();
+    const expected = epoch(page);
+    if (this.pageRefs(page).get(target)?.shadow)
+      throw new ObxError(
+        "SHADOW_ACTION_UNSUPPORTED",
+        "Shadow refs are read-only",
+      );
+    const ref = target.startsWith("@")
+      ? this.resolveRef(page, target)
+      : undefined;
+    await requireTouch(page, deadline);
+    let handle: ElementHandle;
+    if (ref) {
+      // Snapshot handles belong to the ref table. Never redirect a reordered ref.
+      handle = this.nodes.get(ref.entry)!;
+      const same = await deadline.run(() =>
+        ref.locator.evaluateAll(
+          (nodes, original) => nodes[0] === original,
+          handle,
+        ),
+      );
+      if (!same) throw new ObxError("STALE_TARGET", "The control has changed");
+    } else {
+      // Leave time for the pre-dispatch error to get back over the socket.
+      const timeout = Math.min(
+        1500,
+        Math.max(1, Math.floor(deadline.timeout() * 0.75)),
+      );
+      try {
+        handle = await page.locator(target).elementHandle({ timeout });
+      } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError")
+          throw new ObxError(
+            "TARGET_NOT_FOUND",
+            "No element matched the tap selector",
+          );
+        if (
+          error instanceof Error &&
+          error.message.includes("strict mode violation")
+        )
+          throw new ObxError(
+            "AMBIGUOUS_TARGET",
+            "Tap selector matched multiple elements",
+          );
+        throw error;
+      }
+    }
+    try {
+      checkEpoch(page, expected);
+      const title = await tapElement(
+        page,
+        handle,
+        expected,
+        deadline,
+        this.state,
+      );
+      return { ok: true as const, target, url: page.url(), title };
+    } finally {
+      if (!ref) void handle.dispose().catch(() => {});
+    }
+  }
+
   async fill(target: string, value: string, options: BrowseActionOptions = {}) {
     return this.runLocatorAction(target, "fill", { value }, options);
   }
@@ -1965,12 +2073,14 @@ export class BrowseSession {
       if (text !== undefined) {
         await page
           .getByText(text)
+          .visible()
           .first()
           .waitFor({ state: "visible", timeout: deadline.timeout() });
       }
       if (textGone !== undefined) {
         await page
           .getByText(textGone)
+          .visible()
           .first()
           .waitFor({ state: "hidden", timeout: deadline.timeout() });
       }
@@ -2383,6 +2493,9 @@ export class BrowseSession {
               timeoutMs: step.timeoutMs,
             });
             break;
+          case "tap":
+            result = await this.tap(step.target, { timeoutMs: step.timeoutMs });
+            break;
           case "fill":
             result = await this.fill(step.target, step.value, {
               heal: step.heal,
@@ -2448,6 +2561,8 @@ export class BrowseSession {
       }
       deadline.assertNotExpired();
     } catch (error) {
+      if (error instanceof ObxError && error.code === "ACTION_UNCERTAIN")
+        throw error;
       if (
         !deadline.remainingMs() ||
         (error instanceof ObxError && error.code === "DEADLINE_EXCEEDED") ||

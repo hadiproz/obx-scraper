@@ -70,6 +70,7 @@ const steps = {
     timeoutMs: timeout,
   },
   click: { target, heal: bool, force: bool, timeoutMs: timeout },
+  tap: { target, timeoutMs: timeout },
   fill: { target, value: string, heal: bool, timeoutMs: timeout },
   type: {
     target,
@@ -186,6 +187,13 @@ export function validateCommand(
       invalid(`${label}: child frame targets are unsupported`);
   }
   if (
+    method === "snapshot" &&
+    params.interactive !== undefined &&
+    params.interactiveOnly !== undefined &&
+    params.interactive !== params.interactiveOnly
+  )
+    invalid(`${label}: interactive and interactiveOnly must agree`);
+  if (
     method === "wait" &&
     waitKeys.filter((k) => params[k] !== undefined).length !== 1
   )
@@ -203,7 +211,7 @@ export function validateCommand(
     validateSteps(params.steps, params.readOnly as boolean | undefined);
 }
 
-const readOnlyKinds = new Set([
+export const readOnlyKinds = new Set([
   "open",
   "back",
   "forward",

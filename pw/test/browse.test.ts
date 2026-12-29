@@ -27,6 +27,15 @@ function browseFixture() {
     port: 0,
     async fetch(req) {
       const { pathname } = new URL(req.url);
+      if (pathname === "/slow-tab") {
+        await Bun.sleep(450);
+        return new Response("late tab");
+      }
+      if (pathname === "/matches") {
+        return new Response("<p hidden>Result</p><p>Result</p><p>Result</p>", {
+          headers: { "content-type": "text/html" },
+        });
+      }
       if (pathname === "/blocking") {
         return new Response(
           '<!doctype html><title>Pending</title><main id="marker">Pending</main><script src="/blocking.js"></script>',
@@ -512,6 +521,11 @@ test("browse tracks link navigation, matches URL substrings, and accepts interac
     await session.wait({ url: "/page", timeout: 1000 });
     await session.wait({ url: "**/page", timeout: 1000 });
     const snap = await session.act([{ kind: "snapshot", interactive: true }]);
+    const delta = await session.snapshot({
+      interactiveOnly: true,
+      delta: true,
+    });
+    expect(delta.mode).toBe("unchanged");
     expect(
       (snap.steps[0] as { result: { tree: string } }).result.tree,
     ).toContain("[link]");
@@ -530,6 +544,77 @@ test("browse tracks link navigation, matches URL substrings, and accepts interac
     await session.close();
   }
 }, 15000);
+
+test("in-page history traversal preserves the guarded forward and back entries", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    for (const path of ["/page", "/other", "/matches"])
+      await session.open(site.origin + path);
+    for (const [method, destination] of [
+      ["back", "/other"],
+      ["forward", "/matches"],
+      ["back", "/other"],
+    ]) {
+      await session.eval(`history.${method}()`);
+      await session.wait({ url: site.origin + destination, timeout: 2000 });
+    }
+    expect(await session.forward()).toMatchObject({
+      navigated: true,
+      url: site.origin + "/matches",
+    });
+    expect((await session.back()).url).toBe(site.origin + "/other");
+    expect((await session.back()).url).toBe(site.origin + "/page");
+  } finally {
+    await session.close();
+  }
+}, 15000);
+
+test("text waits check all visible matches even after a hidden first match", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/matches");
+    await session.wait({ text: "Result", timeout: 1000 });
+    await session.eval("document.querySelectorAll('p')[1].hidden = true");
+    await expect(
+      session.wait({ textGone: "Result", timeout: 300 }),
+    ).rejects.toThrow();
+    await session.eval("document.querySelectorAll('p')[2].hidden = true");
+    await session.wait({ textGone: "Result", timeout: 1000 });
+  } finally {
+    await session.close();
+  }
+}, 10000);
+
+test("failed tabs new releases the lease and restores the previous non-last tab", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/page");
+    await session.tabsNew(site.origin + "/other");
+    await session.tabsSwitch("t1");
+    const before = await session.tabsList();
+    await expect(
+      session.tabsNew(site.origin + "/slow-tab", { timeoutMs: 150 }),
+    ).rejects.toThrow();
+    await Bun.sleep(500);
+    expect(await session.tabsList()).toEqual(before);
+    expect(session.stats()).toMatchObject({
+      pages: 2,
+      activeLeases: 2,
+      activeIndex: 0,
+    });
+  } finally {
+    await session.close();
+  }
+}, 10000);
 
 test("BrowseSession.act runs compound steps and enforces readOnly before any step executes", async () => {
   const session = new BrowseSession({
@@ -803,6 +888,15 @@ test("BrowseSession Phase 2: tabs, recon, shot, state persistence, and self-heal
     ).value;
     expect(String(cookieText)).toContain("sid=abc123");
     expect(themeText).toBe("dark");
+    await restored.eval("localStorage.removeItem('theme')");
+    await restored.reload();
+    expect(
+      (await restored.eval("localStorage.getItem('theme')")).value,
+    ).toBeNull();
+    await restored.tabsNew(site.origin + "/state-check");
+    expect(
+      (await restored.eval("localStorage.getItem('theme')")).value,
+    ).toBeNull();
   } finally {
     await restored.close();
   }
