@@ -6,6 +6,7 @@ import {
   validateSteps,
   listSessions,
   ObxError,
+  STEALTH_PLATFORMS,
   stopAllSessions,
   stopSession,
   validateSessionName,
@@ -138,7 +139,7 @@ Subcommands:
   read [--query Q] [--full] [--redact-pii] [--strip-data-uri] [--sanitize off|mark|strip] [--format markdown|text|html|rawHtml|json] [--tables] [--microdata]
                                       Compile page via Two-Gear Compiler
   recon [--limit N]                   Inspect live network requests, API endpoints, console logs, and errors
-  shot [-o PATH] [--full-page] [--ref @eN | --selector CSS] [--pdf]
+  shot [-o PATH] [--full-page] [--annotate | --ref @eN | --selector CSS | --pdf]
                                       Capture viewport, full-page, element, or PDF screenshot
   state save <path>                   Export session cookies and localStorage to JSON (0600)
   click <target> [--no-heal] [--force] Click @eN ref or CSS selector (overlay-resilient; self-healing on by default)
@@ -161,7 +162,8 @@ Common options:
   --state <path>                      Load saved cookies/localStorage JSON on session launch
   --read-only                         Block mutating actions (exit 2)
                                       Sites may react to navigation, hover, and scroll
-  --platform <windows|macos|linux|host>
+  --platform <${STEALTH_PLATFORMS.join("|")}>  Launch on open or act starting with open
+  --fingerprint-seed <seed>           Set the browser fingerprint seed
   --identity <name>                   Saved Obscura identity
   --storage-dir <dir>                 Persistent browser storage dir
   --proxy <url>                       Proxy URL
@@ -185,12 +187,7 @@ function daemonOptions(
     allowPrivateNetwork: f["allow-private-network"] as boolean | undefined,
     statePath: f["state-path"] as string | undefined,
     storageStatePath: f.state as string | undefined,
-    platform: choice(f.platform as string | undefined, [
-      "windows",
-      "macos",
-      "linux",
-      "host",
-    ]),
+    platform: choice(f.platform as string | undefined, STEALTH_PLATFORMS),
     identity: f.identity as string | undefined,
     storageDir: f["storage-dir"] as string | undefined,
     proxy: f.proxy as string | undefined,
@@ -771,6 +768,17 @@ export async function run(args: string[]) {
       const steps = await readStepsInput(rest[0]);
       const readOnly = Boolean(f["read-only"]);
       validateSteps(steps, readOnly);
+      const opens = steps[0].kind === "open";
+      if (
+        !opens &&
+        Object.entries(launch).some(
+          ([key, value]) => key !== "timeoutMs" && value !== undefined,
+        )
+      )
+        throw new ObxError(
+          "INVALID_OPTION",
+          "Launch flags require an act recipe starting with open",
+        );
       if (f["dry-run"]) {
         const data = {
           ok: true,
@@ -781,12 +789,11 @@ export async function run(args: string[]) {
         };
         return { data, text: stringify(data) };
       }
-      const startOptions = steps[0].kind === "open" ? launch : undefined;
       const data = (await callSession(
         session,
         "act",
         { steps, readOnly: Boolean(f["read-only"]), timeoutMs },
-        startOptions,
+        opens ? launch : undefined,
       )) as { ok: true; steps: unknown[] };
       return {
         data,

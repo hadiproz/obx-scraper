@@ -1,9 +1,9 @@
 import { chromium, type Browser } from "playwright-core";
-import { fixtureServer, freePort } from "./obscura-harness";
+import { fixtureServer, freePort, probeEngine } from "./obscura-harness";
 
 const LIMIT_MS = 15_000;
+const { binary, version } = probeEngine();
 const fixture = fixtureServer();
-const binary = `${import.meta.dir}/../../.bin/obscura`;
 const cold: {
   trial: number;
   spawnToReadyMs: number | string;
@@ -212,7 +212,7 @@ try {
 }
 
 console.log(
-  `Bun ${Bun.version} | obscura v0.2.9 | per-measurement cap ${LIMIT_MS}ms`,
+  `Bun ${Bun.version} | obscura v${version} | per-measurement cap ${LIMIT_MS}ms`,
 );
 console.log("Cold start (milliseconds)");
 console.table(cold);

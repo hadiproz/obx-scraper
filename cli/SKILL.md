@@ -9,6 +9,10 @@ Run `bin/obx` from the repository or put its `bin` directory on `PATH`. Use Bun 
 
 ```sh
 obx get https://example.org --query 'opening hours' --json
+obx get https://example.org --js --platform android
+obx shot https://example.org --platform android -o phone.png
+obx browse act '[{"kind":"open","url":"https://example.org"},{"kind":"snapshot"}]' --platform android --session phone
+obx browse close --session phone
 obx get https://example.org --schema '{"heading":{"selector":"h1","required":true}}'
 obx get https://example.org --redact-pii --save-baseline baseline.json
 obx get https://example.org --redact-pii --diff baseline.json
@@ -45,6 +49,8 @@ obx browse close
 - `--out-dir dir` on `batch` or `crawl` writes each full page JSON to `dir/<recordId>.json`. The default stdout is a compact manifest `{ runId, status, outDir, items }`; each item contains `index` (batch) or `depth` (crawl), `url`, `state`, `recordId`, `file`, and optional `title`/`errors`. Full page `content` is never duplicated in the manifest. With `--json`, this manifest is in the envelope's `data` field.
 - `--ndjson` on `batch` or `crawl` streams one `{ type: "item", runId, ...page }` per line (compact manifest items with `--out-dir`), then `{ type: "summary", ok, runId, status, exit, error? }`. `status` is the run status object, including `status.status` and `status.counts`. NDJSON takes precedence over `--json`; `-o events.ndjson` streams to that file instead of stdout. Batch acknowledges each receipt only after its event and optional page file have been written.
 - `browse act --dry-run` checks a recipe offline and reports step kinds only. `browse open --no-warmup` skips the origin visit and retry on blocked non-root paths. Unscoped snapshots include up to six child frames at depth two or less. Child refs have `frameUrl`, `frameIndex` and `readOnly: true`; input and `shot --ref` are blocked. Check the page before acting again after `ACTION_UNCERTAIN`.
+- Use `--platform android` on `get --js`, `batch --js`, `shot`, `browse open`, or `browse act` starting with `open`. Android requires stealth (default on). Use a fresh session to change platforms. Launch flags on other recipes fail even with `--dry-run`. `crawl` and `map` do not expose `--platform`.
+- Leave `shot` dimensions unset to preserve the native phone viewport (412×839 CSS pixels at DPR 2.625 on device-width pages). No 1280×720 override is applied. With `--platform android`, supply both `--width` and `--height` for a custom viewport; this sets DPR to 1.
 - Private destinations require `--allow-private-network`. Use it for local fixtures.
 - Text previews default to 10,000 characters. On truncation the last line gives the full file path under `/tmp/obx/runs` (OS tmpdir, overridable via `OBX_RUN_DIR` or `--out-dir` for get). `--max-chars 0` disables the preview cap. Compact manifests are not truncated. `-o` writes the full active serialization: human text by default, the complete JSON envelope with `--json`, or events with `--ndjson`, without also printing it to stdout. Binary `get -o file` and `shot -o file` always write raw bytes; `--json` emits their metadata to stdout instead.
 - `--json` emits a single envelope with `ok`, `version`, `command`, `data` and optional `error` and `warnings`. Read `data.content` for get, `data.results` for search, `data.urls` for map, and `data.items` for batch or crawl (compact items when `--out-dir` is set). Read `data.status.status` for the run state and `data.status.counts` for `{ total, pending, ok, partial, failed }`; crawl totals can include discovered pending URLs beyond the page cap. Exit 0 means complete, 1 means runtime or all-items failure, 2 means invalid usage, and 3 means partial, mixed or low quality. `get --inspect` exposes available failed content and preserves the exit status.

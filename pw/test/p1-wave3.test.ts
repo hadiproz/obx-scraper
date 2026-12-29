@@ -9,7 +9,9 @@ import {
   encodePng,
   inspectStateFile,
   stopAllSessions,
+  validateLaunch,
 } from "../src";
+import { startObscura } from "../src/engine/process";
 
 const tempDir = mkdtempSync(join(tmpdir(), "obx-p1-wave3-"));
 const obxBin = resolve(import.meta.dir, "../../bin/obx");
@@ -19,6 +21,19 @@ const server = Bun.serve({
   port: 0,
   fetch(req) {
     const { pathname } = new URL(req.url);
+    if (pathname === "/phone" || pathname === "/wide") {
+      return new Response(
+        `<!doctype html>${pathname === "/phone" ? '<meta name="viewport" content="width=device-width">' : ""}
+        <body style="margin:0;height:1300px;background:white">
+          <button style="position:absolute;left:40px;top:55px;width:110px;height:48px">Tap</button>
+          <script>
+            window.__mutations = 0;
+            new MutationObserver(records => window.__mutations += records.length)
+              .observe(document.documentElement, {childList:true,subtree:true,attributes:true});
+          </script></body>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
     if (pathname === "/recon") {
       return new Response(
         `<!doctype html>
@@ -219,6 +234,68 @@ test("P1.8: pure-TS PNG decode/annotate/encode round-trip and live shot --annota
     "--json",
   ]);
   expect(conflict.exit).toBe(2);
+}, 20000);
+
+test("Android requires stealth in launch validation and before engine spawn", async () => {
+  validateLaunch({ platform: "android" });
+  const options = { platform: "android", stealth: false } as const;
+  const error = {
+    code: "INVALID_OPTION",
+    message: "platform 'android' requires stealth mode",
+  };
+  await expect(
+    Promise.resolve().then(() => validateLaunch(options)),
+  ).rejects.toMatchObject(error);
+  await expect(startObscura(options)).rejects.toMatchObject(error);
+});
+
+test("Android PNG annotations follow native, fitted and scrolled document geometry without DOM mutations", async () => {
+  const session = new BrowseSession({
+    platform: "android",
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const path = join(tempDir, "phone.png");
+  const rose = [225, 29, 72, 255];
+  async function marked(fullPage = false) {
+    const shot = await session.shot({ path, annotate: true, fullPage });
+    expect(shot.boxesDrawn).toBe(1);
+    const img = await decodePng(await Bun.file(path).bytes());
+    expect(Math.abs(img.width - 1082)).toBeLessThanOrEqual(1);
+    expect(Math.abs(img.height - (fullPage ? 3413 : 2202))).toBeLessThanOrEqual(
+      1,
+    );
+    expect((await session.eval("window.__mutations")).value).toBe(0);
+    return (x: number, y: number) => {
+      const i = 4 * (img.width * y + x);
+      return [...img.data.slice(i, i + 4)];
+    };
+  }
+  try {
+    await session.open(base + "/phone");
+    expect(
+      (
+        await session.eval(
+          "[innerWidth,innerHeight,devicePixelRatio,navigator.maxTouchPoints >= 1]",
+        )
+      ).value,
+    ).toEqual([412, 839, 2.625, true]);
+    const native = await marked();
+    expect(native(105, 144)).toEqual(rose);
+    expect(native(40, 55)).toEqual([255, 255, 255, 255]);
+    await session.eval("window.scrollTo(0, 200)");
+    expect((await session.eval("scrollY")).value).toBe(200);
+    const full = await marked(true);
+    expect(full(105, 144)).toEqual(rose);
+    await session.open(base + "/wide");
+    const fitted = await marked();
+    expect(fitted(44, 61)).toEqual(rose);
+    await session.eval("history.pushState({}, '', '/changed')");
+    const stale = await session.shot({ path, annotate: true });
+    expect(stale).toMatchObject({ boxesDrawn: 0, boxesSkipped: 1 });
+  } finally {
+    await session.close();
+  }
 }, 20000);
 
 test("P1.9: atomic 0600 state save rejects symlinks and offline state info reports counts only", async () => {

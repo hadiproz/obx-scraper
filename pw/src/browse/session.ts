@@ -20,6 +20,7 @@ import type {
 import { resolveTarget, validateUrl } from "../acquire/network-policy";
 import { isBotBlock } from "../acquire/bot-block";
 import { capture } from "../engine/capture";
+import { capturePng } from "../engine/screenshot";
 import { createConnection, type Connection } from "../engine/connection";
 import { clickBlocked, executeAction } from "../engine/actions";
 import type { EngineOptions } from "../engine/process";
@@ -637,7 +638,6 @@ export class BrowseSession {
   private async createManagedPage(deadline: Deadline): Promise<Page> {
     this.assertOpen();
     const { page, release } = await this.connection.acquire(deadline);
-    await this.applyInitialStorageState(page, deadline);
     const guard = async (route: Route) => {
       try {
         const target = validateUrl(route.request().url(), this.allowPrivate);
@@ -647,7 +647,25 @@ export class BrowseSession {
         await route.abort().catch(() => {});
       }
     };
-    await deadline.run(() => page.route("**/*", guard));
+    try {
+      await this.applyInitialStorageState(page, deadline);
+      await deadline.run(() => page.route("**/*", guard));
+      this.assertOpen();
+      if (page.isClosed())
+        throw new ObxError("NO_ACTIVE_PAGE", "Page closed during setup");
+      this.wireManagedPage(page);
+    } catch (error) {
+      await release().catch(() => {});
+      throw error;
+    }
+    this.releases.set(page, release);
+    this.guards.set(page, guard);
+    this.pages.push(page);
+    this.activeIndex = this.pages.length - 1;
+    return page;
+  }
+
+  private wireManagedPage(page: Page) {
     this.attachTelemetry(page);
     const tabId = "t" + ++this.tabSequence;
     this.tabIdByPage.set(page, tabId);
@@ -671,10 +689,6 @@ export class BrowseSession {
     });
     this.refsByPage.set(page, new Map());
     this.statusByPage.set(page, null);
-    this.pages.push(page);
-    this.releases.set(page, release);
-    this.guards.set(page, guard);
-    this.activeIndex = this.pages.length - 1;
     page.on("close", () => {
       const idx = this.pages.indexOf(page);
       if (idx !== -1) {
@@ -692,9 +706,16 @@ export class BrowseSession {
       this.statusByPage.delete(page);
       this.baselinesByPage.delete(page);
       this.guards.delete(page);
-      this.releases.delete(page);
+      void this.releaseLease(page);
     });
-    return page;
+  }
+
+  private async releaseLease(page: Page) {
+    const release = this.releases.get(page);
+    if (!release) return;
+    // An explicit release can itself emit close. Claim the bounded lease first.
+    this.releases.delete(page);
+    await release().catch(() => {});
   }
 
   private async releaseManagedPage(page: Page) {
@@ -708,11 +729,7 @@ export class BrowseSession {
       this.guards.delete(page);
       await page.unroute("**/*", guard).catch(() => {});
     }
-    const release = this.releases.get(page);
-    if (release) {
-      this.releases.delete(page);
-      await release().catch(() => {});
-    }
+    await this.releaseLease(page);
   }
 
   private async ensurePage(deadline: Deadline): Promise<Page> {
@@ -2171,55 +2188,34 @@ export class BrowseSession {
           timeout: deadline.timeout(),
         });
       }
-      const currentRefs = [...this.pageRefs(page).values()].filter(
-        (r) => !r.readOnly && !r.frameIndex && !r.shadow,
-      );
+      const currentRefs = [...this.pageRefs(page).values()]
+        .filter((r) => !r.readOnly && r.frameIndex === undefined && !r.shadow)
+        .slice(0, 64);
+      const before = epoch(page);
       const boxes: AnnotationBox[] = [];
-      for (const entry of currentRefs.slice(0, 64)) {
+      for (const entry of currentRefs) {
+        if (entry.epoch !== before || epoch(page) !== before) continue;
         const handle = this.nodes.get(entry);
-        const box = handle
-          ? await deadline.run(() => handle.boundingBox()).catch(() => null)
-          : await deadline
-              .run(() =>
-                byRole(page, entry.role, entry.name, { scope: entry.scope })
-                  .nth(entry.nth)
-                  .boundingBox({ timeout: Math.min(300, deadline.timeout()) }),
-              )
-              .catch(() => null);
-        if (box) {
-          boxes.push({
-            label: entry.ref,
-            x: box.x,
-            y: box.y,
-            width: box.width,
-            height: box.height,
-          });
-        }
+        if (!handle) continue;
+        const box = await deadline
+          .run(() => handle.boundingBox())
+          .catch(() => null);
+        if (box) boxes.push({ label: entry.ref, ...box });
       }
-      const rawPng = new Uint8Array(
-        await deadline.run(() =>
-          page.screenshot({
-            type: "png",
-            fullPage: Boolean(options.fullPage),
-            timeout: deadline.timeout(),
-          }),
-        ),
-      );
-      const viewport = options.fullPage ? null : page.viewportSize();
-      const annotated = await annotatePng(rawPng, boxes, viewport);
-      bytes = annotated.bytes;
-      boxesDrawn = annotated.boxesDrawn;
-      boxesSkipped = annotated.boxesSkipped;
+      const shot = await capturePng(page, deadline, options);
+      if (shot.geometry && epoch(page) === before && boxes.length) {
+        const annotated = await deadline.run(() =>
+          annotatePng(shot.bytes, boxes, shot.geometry),
+        );
+        bytes = annotated.bytes;
+        boxesDrawn = annotated.boxesDrawn;
+      } else {
+        bytes = shot.bytes;
+        boxesDrawn = 0;
+      }
+      boxesSkipped = currentRefs.length - boxesDrawn;
     } else {
-      bytes = new Uint8Array(
-        await deadline.run(() =>
-          page.screenshot({
-            type: "png",
-            fullPage: Boolean(options.fullPage),
-            timeout: deadline.timeout(),
-          }),
-        ),
-      );
+      bytes = (await capturePng(page, deadline, options)).bytes;
     }
 
     await Bun.write(outPath, bytes, { createPath: true });

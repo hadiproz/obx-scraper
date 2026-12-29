@@ -83,6 +83,28 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+test("act accepts launch flags only for opening recipes, including offline validation", async () => {
+  const run = (steps: string, ...flags: string[]) =>
+    runCmd(obxBin, ["browse", "act", steps, ...flags, "--json"]);
+  const opening =
+    '[{"kind":"open","url":"http://127.0.0.1/"},{"kind":"snapshot"}]';
+  const snapshot = '[{"kind":"snapshot"}]';
+  const ok = await run(opening, "--platform", "android", "--dry-run");
+  expect(ok.exit).toBe(0);
+  expect(JSON.parse(ok.out).data).toMatchObject({ dryRun: true, stepCount: 2 });
+  expect((await run(snapshot, "--timeout", "1000", "--dry-run")).exit).toBe(0);
+  for (const result of [
+    await run(opening, "--platform", "android", "--no-stealth", "--dry-run"),
+    await run(snapshot, "--platform", "android"),
+    await run(snapshot, "--platform", "android", "--dry-run"),
+    await run(snapshot, "--fingerprint-seed", "0", "--dry-run"),
+    await run(snapshot, "--no-stealth", "--dry-run"),
+  ]) {
+    expect(result.exit).toBe(2);
+    expect(JSON.parse(result.out).error.code).toBe("INVALID_OPTION");
+  }
+}, 10000);
+
 test("browse open retries once unless --no-warmup is set", async () => {
   const run = (...args: string[]) =>
     runCmd(obxBin, ["browse", ...args, "--session", "warmup", "--json"]);

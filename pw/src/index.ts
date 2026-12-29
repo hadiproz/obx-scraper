@@ -10,6 +10,7 @@ export {
 } from "./discovery/search";
 export { StateDatabase } from "./state/database";
 export { resolveBinary } from "./engine/binary";
+export { STEALTH_PLATFORMS, type StealthPlatform } from "./engine/process";
 export type { JobStatus } from "./state/receipts";
 export type { JobOptions, JobHandle } from "./jobs/frontier";
 export type { BatchItemResult } from "./jobs/batch";

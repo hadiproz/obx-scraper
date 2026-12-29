@@ -1,5 +1,10 @@
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import { createRuntime, type Runtime, type RuntimeConfig } from "@obx/core";
+import {
+  createRuntime,
+  STEALTH_PLATFORMS,
+  type Runtime,
+  type RuntimeConfig,
+} from "@obx/core";
 import { usage, type Output } from "./out";
 
 export const str = { type: "string" } as const;
@@ -144,7 +149,7 @@ export async function withRuntime(
     timeoutMs: number(flags.timeout, "timeout"),
     allowPrivateNetwork: flags["allow-private-network"],
     statePath: flags["state-path"],
-    platform: choice(flags.platform, ["windows", "macos", "linux", "host"]),
+    platform: choice(flags.platform, STEALTH_PLATFORMS),
     identity: flags.identity,
     storageDir: flags["storage-dir"],
     proxy: flags.proxy,

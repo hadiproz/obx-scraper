@@ -1,4 +1,5 @@
 import { validateUrl } from "../acquire/network-policy";
+import { STEALTH_PLATFORMS, validatePlatform } from "../engine/process";
 import { ObxError } from "../runtime/deadline";
 import type { BrowseStep } from "./session";
 
@@ -144,7 +145,7 @@ export function validateLaunch(options: object) {
       timeoutMs: timeout,
       idleTimeoutSec: optional(integer(1, 2147483)),
       port: optional(integer(0, 65535)),
-      platform: choice("windows", "macos", "linux", "host"),
+      platform: choice(...STEALTH_PLATFORMS),
       stealth: bool,
       allowPrivateNetwork: bool,
       obeyRobots: bool,
@@ -165,6 +166,7 @@ export function validateLaunch(options: object) {
     options as Record<string, unknown>,
     "Launch",
   );
+  validatePlatform(options);
 }
 
 export function validateCommand(

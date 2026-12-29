@@ -120,13 +120,18 @@ function drawLabel(img: PngImage, label: string, bx: number, by: number) {
 export async function annotatePng(
   pngBytes: Uint8Array,
   boxes: readonly AnnotationBox[],
-  viewport?: { width: number; height: number } | null,
+  viewport?: {
+    width: number;
+    height: number;
+    scrollX?: number;
+    scrollY?: number;
+  } | null,
 ): Promise<AnnotateResult> {
   const img = await decodePng(pngBytes);
-  const scaleX =
-    viewport && viewport.width > 0 ? img.width / viewport.width : 1;
-  const scaleY =
-    viewport && viewport.height > 0 ? img.height / viewport.height : 1;
+  // Standalone callers can still supply boxes directly in bitmap pixels.
+  const scaleX = img.width / (viewport?.width ?? img.width);
+  const scaleY = img.height / (viewport?.height ?? img.height);
+  const { scrollX = 0, scrollY = 0 } = viewport ?? {};
 
   let boxesDrawn = 0;
   let boxesSkipped = 0;
@@ -143,12 +148,13 @@ export async function annotatePng(
       boxesSkipped++;
       continue;
     }
-    const rx = Math.round(box.x * scaleX);
-    const ry = Math.round(box.y * scaleY);
+    const rx = Math.round((box.x + scrollX) * scaleX);
+    const ry = Math.round((box.y + scrollY) * scaleY);
     const rw = Math.round(box.width * scaleX);
     const rh = Math.round(box.height * scaleY);
 
     if (
+      ![rx, ry, rw, rh].every(Number.isFinite) ||
       rx + rw <= 0 ||
       ry + rh <= 0 ||
       rx >= img.width ||

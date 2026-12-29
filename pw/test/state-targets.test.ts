@@ -7,6 +7,7 @@ import { lookupHint, saveHint } from "../src/state/hints";
 import { fingerprint } from "../src/targets/fingerprint";
 import { executeAction } from "../src/engine/actions";
 import { startAction } from "../src/state/receipts";
+import { cacheKey } from "../src/state/cache";
 
 test("lazy private WAL database, durable uncertain and interrupted tickets", async () => {
   const dir = `${Bun.env.TMPDIR || "/tmp"}/obx-${crypto.randomUUID()}`;
@@ -200,6 +201,68 @@ test("freshness cache reuses only complete matching results", async () => {
     site.close();
   }
 });
+
+test("cache keys normalize launch defaults and separate stealth and explicit seeds", () => {
+  const request = { url: "https://example.org/", js: true, maxAgeMs: 60000 };
+  const key = cacheKey(request, {});
+  expect(key).toBeDefined();
+  expect(cacheKey(request, { platform: "windows", stealth: true })).toBe(key);
+  expect(cacheKey(request, { platform: "windows", stealth: false })).not.toBe(
+    key,
+  );
+  const zero = cacheKey(request, { fingerprintSeed: 0 });
+  expect(zero).not.toBe(key);
+  expect(zero).toBe(cacheKey(request, { fingerprintSeed: "0" }));
+  expect(zero).not.toBe(cacheKey(request, { fingerprintSeed: 1 }));
+});
+
+test("shared SQLite cache keeps Windows and Android layouts separate across runtimes", async () => {
+  const dir = `${Bun.env.TMPDIR || "/tmp"}/obx-${crypto.randomUUID()}`;
+  let hits = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/") hits++;
+      return new Response(
+        `<!doctype html><meta name="viewport" content="width=device-width">
+        <main><p>This page reports the available layout width for the current browser. The returned content should always match the requested device profile.</p></main>
+        <script>document.querySelector('p').append(' Width: ' + innerWidth)</script>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  const config = {
+    statePath: dir + "/state.sqlite",
+    allowPrivateNetwork: true,
+  };
+  const request = {
+    url: server.url.href,
+    js: true,
+    maxAgeMs: 60000,
+    warmup: false,
+    format: "text",
+  } as const;
+  const windows = createRuntime({ ...config, platform: "windows" });
+  const android = createRuntime({ ...config, platform: "android" });
+  try {
+    expect((await windows.scrape(request)).content.payload).toContain(
+      "Width: 1280",
+    );
+    expect((await android.scrape(request)).content.payload).toContain(
+      "Width: 412",
+    );
+    expect(hits).toBe(2);
+    expect((await android.scrape(request)).content.payload).toContain(
+      "Width: 412",
+    );
+    expect(hits).toBe(2);
+  } finally {
+    await Promise.all([windows.close(), android.close()]);
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20000);
 
 test("StateDatabase auto-prunes expired runs, cache, and tickets while keeping active runs", () => {
   const state = new StateDatabase(":memory:");

@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
-const DEFAULT_VERSION = "v0.2.9";
+import { linkSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+
+const DEFAULT_VERSION = "v0.3.0";
 const RELEASE_BASE = "https://github.com/h4ckf0r0day/obscura/releases/download";
 const variants = [
   "stealth",
@@ -79,7 +81,7 @@ async function run(command: string[], options: { cwd?: string } = {}) {
     new Response(child.stderr).text(),
   ]);
   if (exitCode !== 0)
-    fail(`${command[0]} exited ${exitCode}: ${stderr || stdout}`);
+    throw new Error(`${command[0]} exited ${exitCode}: ${stderr || stdout}`);
   return stdout.trim();
 }
 
@@ -92,7 +94,35 @@ const binaryName = process.platform === "win32" ? "obscura.exe" : "obscura";
 const workerName =
   process.platform === "win32" ? "obscura-worker.exe" : "obscura-worker";
 const binaryPath = `${dest}/${binaryName}`;
+const workerPath = `${dest}/${workerName}`;
 const metadataPath = `${dest}/.installed.json`;
+const expectedVersion = `obscura ${options.version.slice(1)}`;
+
+// Keep the old inodes available for rollback without removing the live names.
+function publish(staging: string) {
+  const replaced: { path: string; backup?: string }[] = [];
+  try {
+    for (const name of [binaryName, workerName]) {
+      const path = `${dest}/${name}`;
+      let backup: string | undefined = `${staging}/${name}.old`;
+      try {
+        linkSync(path, backup);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        backup = undefined;
+      }
+      renameSync(`${staging}/${name}`, path);
+      replaced.push({ path, backup });
+    }
+    renameSync(`${staging}/.installed.json`, metadataPath);
+  } catch (error) {
+    for (const { path, backup } of replaced.reverse()) {
+      if (backup) renameSync(backup, path);
+      else rmSync(path, { force: true });
+    }
+    throw error;
+  }
+}
 
 try {
   const current = (await Bun.file(metadataPath)
@@ -107,9 +137,10 @@ try {
     current?.version === options.version &&
     current.variant === options.variant &&
     current.asset === asset &&
-    (await Bun.file(binaryPath).exists())
+    (await Bun.file(binaryPath).exists()) &&
+    (await Bun.file(workerPath).exists()) &&
+    (await run([binaryPath, "--version"]).catch(() => null)) === expectedVersion
   ) {
-    await run([binaryPath, "--version"]);
     console.log(
       `obscura ${options.version} (${options.variant}) already installed at ${dest}`,
     );
@@ -139,21 +170,45 @@ try {
     fail(`SHA-256 mismatch for ${asset}: expected ${entry[1]}, got ${sha256}`);
 
   await Bun.$`mkdir -p ${dest}`;
-  const archivePath = `${dest}/${asset}`;
-  await Bun.write(archivePath, archive);
-  if (asset.endsWith(".zip"))
-    await run(["unzip", "-o", archivePath, binaryName, workerName, "-d", dest]);
-  else
-    await run(["tar", "-xzf", archivePath, "-C", dest, binaryName, workerName]);
-  await Bun.$`chmod 0755 ${binaryPath} ${dest}/${workerName}`;
-  const versionOutput = await run([binaryPath, "--version"]);
-  if (!versionOutput.includes(options.version.slice(1)))
-    fail(`installed binary reported unexpected version: ${versionOutput}`);
-  await Bun.write(
-    metadataPath,
-    `${JSON.stringify({ version: options.version, variant: options.variant, asset, sha256, installedAt: new Date().toISOString() }, null, 2)}\n`,
-  );
-  await Bun.$`rm -f ${archivePath}`;
+  const staging = mkdtempSync(`${dest}/.staging-`);
+  try {
+    const archivePath = `${staging}/${asset}`;
+    await Bun.write(archivePath, archive);
+    if (asset.endsWith(".zip"))
+      await run([
+        "unzip",
+        "-o",
+        archivePath,
+        binaryName,
+        workerName,
+        "-d",
+        staging,
+      ]);
+    else
+      await run([
+        "tar",
+        "-xzf",
+        archivePath,
+        "-C",
+        staging,
+        binaryName,
+        workerName,
+      ]);
+    const stagedBinary = `${staging}/${binaryName}`;
+    await Bun.$`chmod 0755 ${stagedBinary} ${staging}/${workerName}`;
+    const versionOutput = await run([stagedBinary, "--version"]);
+    if (versionOutput !== expectedVersion)
+      throw new Error(
+        `installed binary reported unexpected version: ${versionOutput}`,
+      );
+    await Bun.write(
+      `${staging}/.installed.json`,
+      `${JSON.stringify({ version: options.version, variant: options.variant, asset, sha256, installedAt: new Date().toISOString() }, null, 2)}\n`,
+    );
+    publish(staging);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
   console.log(
     `Installed obscura ${options.version} (${options.variant}) at ${dest}; sha256=${sha256}`,
   );

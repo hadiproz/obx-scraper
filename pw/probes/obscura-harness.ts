@@ -1,4 +1,17 @@
 import { chromium, type Browser, type Page } from "playwright-core";
+import { resolveBinary } from "../src/engine/binary";
+
+export function probeEngine() {
+  const binary = resolveBinary();
+  const result = Bun.spawnSync([binary, "--version"]);
+  const output = result.stdout.toString().trim();
+  const version = /^obscura (\S+)$/.exec(output)?.[1];
+  if (!result.success || !version)
+    throw new Error(
+      `Cannot read ${binary} version: ${result.stderr.toString() || output}`,
+    );
+  return { binary, version };
+}
 
 export type ObscuraProcess = {
   port: number;
@@ -23,9 +36,7 @@ export async function startObscura(
   extraArgs: string[] = [],
   env: Record<string, string> = {},
 ): Promise<ObscuraProcess> {
-  const binary = `${import.meta.dir}/../../.bin/obscura`;
-  if (!(await Bun.file(binary).exists()))
-    throw new Error(`Obscura binary missing: ${binary}; run bun run setup`);
+  const binary = resolveBinary();
   const port = await freePort();
   const child = Bun.spawn(
     [
@@ -40,17 +51,18 @@ export async function startObscura(
     ],
     {
       stdout: "ignore",
-      stderr: "ignore",
+      stderr: "pipe",
       stdin: "ignore",
       env: { ...Bun.env, ...env },
     },
   );
+  const stderr = new Response(child.stderr).text().catch(() => "");
   const deadline = Date.now() + 15_000;
   let endpoint: string | undefined;
   while (Date.now() < deadline) {
     if (child.exitCode !== null)
       throw new Error(
-        `Obscura exited before CDP became ready (exit ${child.exitCode}; args=${extraArgs.join(" ")})`,
+        `Obscura exited before CDP became ready (exit ${child.exitCode}): ${(await stderr).trim()}`,
       );
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`);

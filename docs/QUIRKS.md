@@ -80,3 +80,27 @@ Measurements are milliseconds on this host, using local HTTP fixtures and a 15,0
 - `bun pw/probes/perf-probe.ts`: all measurements completed without timeouts.
 - `git status --short --ignored`: `.bin/`, `node_modules/`, `pw/node_modules/`, and `cli/node_modules/` are ignored. No engine binaries are tracked.
 - Process check after both probes: no remaining Obscura process was found.
+
+## 2026-12-29: Desktop Obscura v0.3.0
+
+Linux x86_64, stealth build, Bun 1.5.0, `playwright-core@1.66.0`. The forced install verified the archive against the release `SHA256SUMS`. The executable reported `obscura 0.3.0`; `engine status` and `doctor` both selected this build.
+
+| Artifact                              | SHA-256                                                            |
+| ------------------------------------- | ------------------------------------------------------------------ |
+| `obscura-x86_64-linux-stealth.tar.gz` | `193a552e1a50cdc440bd126d6c1aaa71126b11cb4395bd3b579daa81b320f2a0` |
+| `obscura`                             | `9ae526561e16b13c7bff0e16d6de44b5ff893094f12c53fde10f98beea6b6c87` |
+| `obscura-worker`                      | `d4ea0fe959c880481a87bd9160fe1b289b74afe2499f2fb91b0f9d770830e5d9` |
+
+- **Native probe:** 14/15 passed (exit 1). Child-frame reads and ARIA snapshots worked. The click fallback saw a 0×0 box at (0, 0) and `data-clicked=null`. Keep child-frame input disabled. `serve` rejected `--fingerprint-seed`; the storage restart check passed using the environment fallback. The performance probe completed all measurements within its 15 s cap.
+- **Navigation (#1966):** Raw CDP navigation and reload replies can arrive at document commit, before a blocking script runs. Keep `waitUntil: "load"`. The routed open/reload fixture checks distinct script-updated titles and DOM markers on both loads.
+- **Auto-attach (#2032):** The upgrade trace showed no unsolicited attach before subscription, replay for existing pages and an attach event before the next create reply. Playwright's browser-level subscription supports tab creation and reopening with the existing driver. Keep single-worker `serve`.
+- **Adaptive PNG:** The upgrade fixtures produced unfiltered rows on a uniform page and Sub/Paeth rows on stripes. The existing decoder handles RGBA8. `pw/test/png-filters.test.ts` checks all five row filters across three IDAT chunks, including a split zlib header, and expects `UNSUPPORTED_MEDIA` for a corrupt IDAT CRC.
+
+## 2026-12-29: Android on Obscura v0.3.0
+
+`--platform android` requires stealth. Use it with `get --js`, `batch --js`, `shot`, `browse open`, or `browse act` starting with `open`. `crawl` and `map` do not expose the platform flag. Launch settings apply to the whole session.
+
+- **Native viewport:** `shot` omits the 1280×720 override when dimensions are absent. The local `width=device-width` fixture reported 412×839 CSS pixels, DPR 2.625 and touch support. Explicit Android `--width` and `--height` must be paired and reset DPR to 1.
+- **Fitted layouts:** Without viewport metadata, the 980 CSS pixel layout fits the phone screen. A viewport clip keeps the bitmap near 1082×2202 pixels. Full-page capture keeps the entire document.
+- **Annotations:** The driver can report a null viewport. Scale each axis from the decoded PNG and live CSS dimensions, adding scroll offsets for full-page captures. The same button at CSS (40, 55) had a rose border at bitmap (105, 144) on the device-width fixture and (44, 61) on the fitted fixture. The mutation observer recorded zero changes.
+- **Cache:** A shared SQLite file returned width 1280 for Windows and 412 for Android, then reused the Android result. The new key namespace leaves older entries in place until normal pruning.

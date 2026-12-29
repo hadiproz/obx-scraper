@@ -19,7 +19,14 @@ export function cacheKey(request: ScrapeRequest, config: RuntimeConfig) {
     return;
   const normalized = new URL(url);
   normalized.hash = "";
+  const stealth = config.stealth !== false;
   return digest([
+    "scrape-cache:v2",
+    config.platform ?? (stealth ? "windows" : null),
+    stealth,
+    config.fingerprintSeed === undefined
+      ? null
+      : String(config.fingerprintSeed),
     normalized.href,
     options,
     config.probeMarkdownSiblings,

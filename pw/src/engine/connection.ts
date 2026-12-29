@@ -118,6 +118,9 @@ export function createConnection(options: ConnectionOptions = {}) {
       if (released) return;
       released = true;
       if (borrowed) borrowedPages.delete(borrowed);
+      // An external close already finished. Drop ownership and count the
+      // release synchronously instead of awaiting a second page.close().
+      else if (page?.isClosed()) ownedPages.delete(page);
       else if (page) await closePage(page);
       if (
         --users === 0 &&

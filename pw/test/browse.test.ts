@@ -21,11 +21,36 @@ import {
 const tempDir = mkdtempSync(join(tmpdir(), "obx-browse-test-"));
 
 function browseFixture() {
+  let scriptLoads = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       const { pathname } = new URL(req.url);
+      if (pathname === "/blocking") {
+        return new Response(
+          '<!doctype html><title>Pending</title><main id="marker">Pending</main><script src="/blocking.js"></script>',
+          {
+            headers: {
+              "content-type": "text/html",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      }
+      if (pathname === "/blocking.js") {
+        const load = ++scriptLoads;
+        await Bun.sleep(150);
+        return new Response(
+          `document.getElementById('marker').textContent = 'Ready ${load}'; document.title = 'Loaded ${load}';`,
+          {
+            headers: {
+              "content-type": "application/javascript",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      }
       if (pathname === "/page") {
         return new Response(
           `<!doctype html>
@@ -315,6 +340,80 @@ afterAll(async () => {
   await stopAllSessions(tempDir);
   site.close();
   rmSync(tempDir, { recursive: true, force: true });
+});
+
+test("external page close releases its lease and the session can reopen", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    await session.open(site.origin + "/page");
+    expect(session.stats()).toMatchObject({ pages: 1, activeLeases: 1 });
+    await session["pages"][0].close();
+    expect(session.stats()).toMatchObject({ pages: 0, activeLeases: 0 });
+    const reopened = await session.open(site.origin + "/other");
+    expect(reopened.title).toBe("Other Page");
+    expect(session.stats()).toMatchObject({ pages: 1, activeLeases: 1 });
+    expect((await session.snapshot()).tree).toContain("Other Page");
+    await session.tabsClose();
+    expect(session.stats()).toMatchObject({ pages: 1, activeLeases: 1 });
+  } finally {
+    await session.close();
+  }
+  expect(session.stats().activeLeases).toBe(0);
+});
+
+test("page setup failure closes the unpublished page and releases its lease", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  const wire = session["wireManagedPage"];
+  let failedPage: import("playwright-core").Page | undefined;
+  try {
+    session["wireManagedPage"] = (page) => {
+      failedPage = page;
+      throw new Error("wiring failed");
+    };
+    await expect(session.open(site.origin + "/page")).rejects.toThrow(
+      "wiring failed",
+    );
+    expect(failedPage?.isClosed()).toBe(true);
+    expect(session.stats()).toMatchObject({ pages: 0, activeLeases: 0 });
+    session["wireManagedPage"] = wire;
+    expect((await session.open(site.origin + "/other")).status).toBe(200);
+    expect(session.stats().activeLeases).toBe(1);
+  } finally {
+    await session.close();
+  }
+});
+
+test("open and reload wait for a blocking classic script after document commit", async () => {
+  const session = new BrowseSession({
+    allowPrivateNetwork: true,
+    statePath: ":memory:",
+  });
+  try {
+    const url = site.origin + "/blocking";
+    for (const load of [1, 2]) {
+      const result =
+        load === 1
+          ? await session.open(url, { warmup: false })
+          : await session.reload();
+      expect(result).toMatchObject({
+        url,
+        status: 200,
+        title: `Loaded ${load}`,
+      });
+      expect(
+        (await session.eval("document.getElementById('marker').textContent"))
+          .value,
+      ).toBe(`Ready ${load}`);
+    }
+  } finally {
+    await session.close();
+  }
 });
 
 test("BrowseSession achieves zero DOM mutations across snapshot, duplicate-role click, and fill", async () => {

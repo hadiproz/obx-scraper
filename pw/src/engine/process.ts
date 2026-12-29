@@ -1,9 +1,18 @@
 import { Deadline, ObxError } from "../runtime/deadline";
 import { resolveBinary } from "./binary";
 
+export const STEALTH_PLATFORMS = [
+  "windows",
+  "macos",
+  "linux",
+  "android",
+  "host",
+] as const;
+export type StealthPlatform = (typeof STEALTH_PLATFORMS)[number];
+
 export interface EngineOptions {
   stealth?: boolean;
-  platform?: "windows" | "macos" | "linux" | "host";
+  platform?: StealthPlatform;
   identity?: string;
   storageDir?: string;
   proxy?: string;
@@ -11,6 +20,14 @@ export interface EngineOptions {
   obeyRobots?: boolean;
   port?: number;
   fingerprintSeed?: string | number;
+}
+
+export function validatePlatform(options: EngineOptions) {
+  if (options.platform === "android" && options.stealth === false)
+    throw new ObxError(
+      "INVALID_OPTION",
+      "platform 'android' requires stealth mode",
+    );
 }
 
 function argumentsFor(options: EngineOptions, readyFile: string) {
@@ -104,6 +121,7 @@ export async function startObscura(
   deadline = new Deadline(),
 ) {
   deadline.assertNotExpired();
+  validatePlatform(options);
   const readyPath = `${Bun.env.TMPDIR || Bun.env.TEMP || "/tmp"}/obx-${crypto.randomUUID()}.json`;
   const env = { ...Bun.env };
   delete env.OBSCURA_ALLOW_PRIVATE_NETWORK;

@@ -4,7 +4,7 @@
 
 Scraping, rendering, extraction and crawl state run **100% locally**. `obx get` and OpenCode `tools.obx.get` use **Smart HTTP-first** by default. Static HTML and Markdown can be read without starting a browser. For documentation URLs, obx can also find Markdown through a `.md` sibling or `llms.txt`. Search queries go to external indexes or your configured SearXNG instance. Reading search results uses the same local scraper.
 
-The TypeScript workspaces run on the Rust-based Bun 1.4.5+ runtime. `playwright-core` 1.66.0 drives Obscura v0.2.9, a Rust browser engine. No Node.js runtime or hosted scraping service is required.
+The TypeScript workspaces run on the Rust-based Bun 1.4.5+ runtime. `playwright-core` 1.66.0 drives Obscura v0.3.0, a Rust browser engine. No Node.js runtime or hosted scraping service is required.
 
 ## Quick start
 
@@ -58,6 +58,23 @@ Use `--js` (`js: true`) to go straight to the browser or `--http` (`http: true`)
 The last command resumes the `docs` run from the table. Use the same state directory when resuming. The default database is `~/.local/state/obx/state.sqlite`. Set `XDG_STATE_HOME` to change the parent directory or `--state-path` to select a database.
 
 Cancelled crawls and crawls with pending work are exempt from the 20-run history limit. Resume within seven days of the last update. A crash can leave a run marked as running; those runs expire after one day without updates.
+
+### Android browser profile
+
+Use `--platform android` with `get --js`, `batch --js`, `shot`, `browse open`, or `browse act` when the first step is `open`. Android requires stealth mode (enabled by default). The platform flag alone keeps HTTP-first reads. `crawl` and `map` do not expose it. Start a separate browse session to change profiles.
+
+```sh
+bin/obx get https://example.org --js --platform android
+bin/obx batch urls.txt --js --platform android
+bin/obx shot https://example.org --platform android -o phone.png
+bin/obx browse open https://example.org --session phone --platform android
+bin/obx browse shot --session phone --annotate -o controls.png
+bin/obx browse close --session phone
+```
+
+Omit both dimensions to keep the native viewport, including for saved phone identities. `shot` no longer forces 1280×720. With `width=device-width`, Android uses 412×839 CSS pixels at device pixel ratio (DPR) 2.625. A custom Android viewport requires both `--width` and `--height` and resets DPR to 1.
+
+In the SDK, set `platform: "android"` on `createRuntime` and `js: true` on the scrape request. The `maxAgeMs` cache separates results by platform, effective stealth setting and explicit fingerprint seed. Use separate batch run IDs for different profiles.
 
 ### Interactive browser (`obx browse`)
 
@@ -123,7 +140,7 @@ Reuse the runtime across calls to share the browser connection. Acknowledge each
 
 ## Measured performance and limits
 
-These results come from self-contained local fixtures on Linux with Bun 1.4.5 and Obscura v0.2.9. Anyone can reproduce them directly from this checkout.
+These Linux fixture results use Bun 1.4.5. The native browser row records the 2026-12-13 Obscura v0.2.9 baseline. See [desktop v0.3.0 verification](docs/QUIRKS.md#2026-12-29-desktop-obscura-v030) for the current engine and its remaining child-frame input limitation.
 
 | Probe                                      | Observation                                                                                                                                                                |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

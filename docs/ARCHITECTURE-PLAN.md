@@ -31,6 +31,8 @@ Build **`obx-scraper`** (CLI command: `obx`, core SDK: `@obx/core` in `pw/`, opt
 
 ### 2.1 Core Engine & Driver
 
+**Desktop update (2026-12-29):** The installer now pins Obscura `v0.3.0` with `playwright-core@1.66.0`. Child-frame reads work; input remains disabled after the [native click check](QUIRKS.md#2026-12-29-desktop-obscura-v030) failed. The table records the original 2026-12-13 targets and upstream claims.
+
 | Component             | Legacy (`obscura-local`) | Target (`obx-scraper`) | Key Verified Changes                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | --------------------- | ------------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bun`                 | `1.x`                    | **`1.4.5+`**           | Rust core rewrite (>535k LOC), 35–48% lower RAM, ~5x lower idle CPU, built-in SQLite `3.54.1`, `bun dedupe`, `bun prune`, `bun why`, `bun fmt`, `bun check`, `bun test --parallel`, `HTMLRewriter`.                                                                                                                                                                                                                                                |
@@ -89,7 +91,7 @@ obx-scraper/
 │   └── test/                     # End-to-end CLI tests (T1–T15+ contract)
 └── docs/
     ├── ARCHITECTURE-PLAN.md      # This plan
-    ├── QUIRKS.md                 # Verified Obscura v0.2.9 + Playwright 1.66.0 + Bun 1.4.5 notes
+    ├── QUIRKS.md                 # Obscura v0.3.0 verification and historical baseline
     ├── SEARCH-ENGINES.md         # Max-Free-First search chain & provider specs
     └── OPENCODE-CODEMODE.md      # Design spec for upgrading ~/.config/opencode/plugins/obx-get.ts
 ```
@@ -101,7 +103,7 @@ obx-scraper/
 ### 4.1 Single Operation State Machine (`pw` owns everything, CLI only parses & presents)
 
 ```text
-validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.2.9 stealth escalation)
+validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.3.0 stealth escalation)
          -> execute requested actions (at-most-once) -> capture bounded source
          -> compile (streaming htmlparser2 OR Defuddle main-content)
          -> adjudicate quality -> bounded read-only recovery if eligible
@@ -121,13 +123,13 @@ validate -> admit global budget -> acquire (HTTP fast-path -> Obscura v0.2.9 ste
   - Manual redirect loop (`max 10`, rejects `user:pass@`, per-hop SSRF/private-IP guard unless `--allow-private-network`, strips custom headers on cross-origin redirect).
   - Streaming bounded body reader (hard byte cap, immediate abort on overflow).
   - Zero-DOM streaming `htmlparser2` / `HTMLRewriter` for link extraction and fast full-page Markdown conversion → **zero browser spawn for static sites**.
-- **Gear 2 — Obscura v0.2.9 Maximum Local Stealth & Bypass Escalation:**
+- **Gear 2 — Obscura v0.3.0 desktop browser:**
   - Triggered automatically when HTTP hits `cf-mitigated: challenge` (HTTP 403), Katana-style bot-block signatures, JS thin-shell heuristics (large HTML with tiny text density), or explicit browser actions/screenshots/PDF.
   - Shares **one lazily-spawned Obscura CDP connection per runtime** (zero per-URL process spawn).
-  - Leverages every built-in Obscura v0.2.9 stealth & anti-detect primitive:
+  - Uses single-worker `serve` and waits for `load` by default. Desktop options include:
     - `--stealth --platform windows|macos|linux|host` (aligned TLS, UA, Client Hints, navigator, CDP metadata)
     - `--identity <name>` (persistent proxy + browser settings + storage dir)
-    - `--fingerprint-seed <seed>` (reproducible screen/CPU/memory/audio values across workers & restarts)
+    - `obx --fingerprint-seed <seed>` (forwarded via `OBSCURA_FINGERPRINT_SEED` for `serve`)
     - `--storage-dir` (persistent cookies & copy-on-write localStorage)
     - Opt-in `webgl-preview` binary variant (Linux x86-64) selectable via `obx engine install --variant webgl-preview`
     - Optional ad/tracker blocking via non-blocking route `fallback()` (Scrapling `playwright-blocker` pattern) to speed up heavy JS pages without breaking route handlers.
@@ -214,7 +216,7 @@ Based on direct inspection of `opencode-v2` (`packages/core/src/codemode/tool.ts
 
 Every phase is dispatched to OpenCode **`xingchi-codex/gpt-6.3-astra#medium`** with explicit briefs, then audited by Antigravity (verifying only gaps/untested deliverables).
 
-### Phase 0 — Engine Bootstrap & Empirical Probe (`Bun 1.4.5` + `obscura v0.2.9` + `playwright-core 1.66.0`)
+### Phase 0 — Engine Bootstrap & Empirical Probe (2026-12-13 baseline: `Bun 1.4.5` + `obscura v0.2.9` + `playwright-core 1.66.0`)
 
 - Implement `scripts/install-obscura.ts` using pure Bun APIs (`fetch`, `Bun.write`, `Bun.CryptoHasher` for `SHA256SUMS`, `Bun.spawn` for archive extraction) supporting OS/arch detection + `--variant stealth|no-render-stealth|webgl-preview`.
 - Install `playwright-core@1.66.0` via `bun install`, verify `bun dedupe && bun prune`, download `obscura v0.2.9`.
@@ -227,7 +229,7 @@ Every phase is dispatched to OpenCode **`xingchi-codex/gpt-6.3-astra#medium`** w
 
 ### Phase 1 — Engine Adapter, HTTP Fast-Path & Single Operation Core
 
-- Build `pw/src/engine/` (binary locator, PID-scoped `Bun.spawn` lifecycle, single shared CDP connection lease, native actions, `semantics.ts` with main + child frame support per Phase 0 proof, v0.2.9 `--identity`/`--fingerprint-seed`/`--platform`/`--storage-dir`).
+- Build `pw/src/engine/` (binary locator, PID-scoped `Bun.spawn` lifecycle, single shared CDP connection, native main-frame actions, read-only child frames, v0.3.0 desktop identity, seed, platform and storage options).
 - Build `pw/src/acquire/` (OpenCode v2-inspired HTTP fast-path: `Accept: text/markdown`, manual redirect + SSRF guard, bounded streaming body, `cf-mitigated` + Katana bot-block detector, selective Obscura stealth escalation).
 - Build `pw/src/runtime/` (global deadline, typed result contract, `createRuntime()`).
 - **Exit Gate:** `bun check` clean; engine lifecycle, ownership, HTTP negotiation, redirect/SSRF, and escalation tests pass with zero leaked processes.

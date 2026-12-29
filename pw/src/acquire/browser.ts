@@ -8,6 +8,7 @@ import {
   type ActionReceipt,
 } from "../engine/actions";
 import { capture } from "../engine/capture";
+import { capturePng } from "../engine/screenshot";
 import type { SemanticOptions } from "../engine/semantics";
 import { observePage, type Observation } from "../targets/observe";
 import type { StateDatabase } from "../state/database";
@@ -177,15 +178,8 @@ export async function openBrowserPage(
         await deadline.run(() =>
           Bun.sleep(Math.min(waitMs, deadline.timeout())),
         );
-      return deadline.run(() =>
-        pdf
-          ? page.pdf({ printBackground: true })
-          : page.screenshot({
-              type: "png",
-              fullPage,
-              timeout: deadline.timeout(),
-            }),
-      );
+      if (pdf) return deadline.run(() => page.pdf({ printBackground: true }));
+      return (await capturePng(page, deadline, { fullPage })).bytes;
     },
     actions,
     close: () => (closed ??= cleanup()),

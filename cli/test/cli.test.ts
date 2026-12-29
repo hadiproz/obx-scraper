@@ -846,6 +846,32 @@ test("search uses local SSE and fetches locally", async () => {
   expect(data.level).toBe("exa-keyless");
   expect(data.results[0].content).toContain("Orchards");
 });
+test("shot preserves the fitted phone viewport and requires paired Android overrides", async () => {
+  const phone = ["shot", base + "/tiny", "--platform", "android"];
+  for (const flags of [
+    ["--width", "500"],
+    ["--height", "700"],
+    ["--no-stealth"],
+  ]) {
+    const result = await cli([...phone, ...flags, "--json"]);
+    expect(result.exit).toBe(2);
+    expect(JSON.parse(result.out).error.code).toBe("INVALID_OPTION");
+  }
+  const path = join(root, "phone.png");
+  async function size(args: string[]) {
+    await json([...args, "-o", path]);
+    const header = readFileSync(path);
+    return [header.readUInt32BE(16), header.readUInt32BE(20)];
+  }
+  const [width, height] = await size(phone);
+  expect(Math.abs(width - 1082)).toBeLessThanOrEqual(1);
+  expect(Math.abs(height - 2202)).toBeLessThanOrEqual(1);
+  expect(await size([...phone, "--width", "500", "--height", "700"])).toEqual([
+    500, 700,
+  ]);
+  expect(await size(["shot", base, "--width", "500"])).toEqual([500, 720]);
+}, 20000);
+
 test("shot PNG and PDF signatures", async () => {
   for (const pdf of [false, true]) {
     const path = join(root, pdf ? "shot.pdf" : "shot.png");

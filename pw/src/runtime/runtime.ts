@@ -6,6 +6,7 @@ import {
   RateLimited,
 } from "../acquire/network-policy";
 import { createConnection } from "../engine/connection";
+import { validatePlatform } from "../engine/process";
 import type { ActionReceipt } from "../engine/actions";
 import { Deadline, ObxError, positive } from "./deadline";
 import type { RuntimeConfig, ScrapeRequest } from "./request";
@@ -21,7 +22,10 @@ import type { JobOptions, JobRuntime } from "../jobs/frontier";
 import { mapDomain, sitemapUrls, type MapRequest } from "../discovery/sitemaps";
 import { RuntimeAdmission } from "./admission";
 
-export function createRuntime(config: RuntimeConfig = {}) {
+export function createRuntime(options: RuntimeConfig = {}) {
+  // Keep cache keys aligned with the launch profile for the runtime's lifetime.
+  const config = { ...options };
+  validatePlatform(config);
   const maxHttpConcurrency =
     config.maxHttpConcurrency === undefined
       ? 16

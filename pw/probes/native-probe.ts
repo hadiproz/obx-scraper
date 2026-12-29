@@ -2,10 +2,14 @@ import {
   fixtureServer,
   firstLine,
   mainPage,
+  probeEngine,
   record,
   startObscura,
 } from "./obscura-harness";
 
+const { binary, version } = probeEngine();
+console.log(`obscura v${version} | ${binary}`);
+const storageCheck = `v${version} flags + storage persistence smoke`;
 const results: { name: string; ok: boolean; detail: string }[] = [];
 const fixture = fixtureServer();
 let server: Awaited<ReturnType<typeof startObscura>> | undefined;
@@ -284,7 +288,11 @@ try {
         storageDir,
       ]);
     } catch (error) {
-      if (!/fingerprint-seed|unexpected argument/i.test(firstLine(error)))
+      if (
+        !/: error: unexpected argument '--fingerprint-seed' found$/.test(
+          firstLine(error),
+        )
+      )
         throw error;
       seedFlagAvailable = false;
       smoke = await startObscura(
@@ -329,17 +337,12 @@ try {
       );
     record(
       results,
-      "v0.2.9 flags + storage persistence smoke",
+      storageCheck,
       state.cookie.includes("obx_probe=present") && state.local === "persisted",
       `${JSON.stringify(state)}; fingerprint seed ${seedFlagAvailable ? "CLI flag accepted" : "CLI flag rejected; env fallback used"}`,
     );
   } catch (error) {
-    record(
-      results,
-      "v0.2.9 flags + storage persistence smoke",
-      false,
-      firstLine(error),
-    );
+    record(results, storageCheck, false, firstLine(error));
   } finally {
     await smoke?.stop();
     await Bun.$`rm -rf ${storageDir}`;
